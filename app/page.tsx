@@ -1,13 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { FilesetResolver, PoseLandmarker } from "@mediapipe/tasks-vision";
 
 type MonitorState = "idle" | "loading" | "calibrating" | "good" | "warning" | "lost" | "error";
 type Point = { x: number; y: number; visibility?: number };
 
-const CONNECTIONS: [number, number][] = [[7, 11], [8, 12], [11, 12], [11, 23], [12, 24], [23, 24]];
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+type TrackingGeometry = {
+  rawEar: Point;
+  ear: Point;
+  shoulder: Point;
+  nose: Point;
+  scale: number;
+  facing: number;
+  side: 0 | 1;
+};
 
 function formatTime(total: number) {
   const minutes = Math.floor(total / 60).toString().padStart(2, "0");
@@ -29,6 +38,10 @@ export default function Home() {
   const startedAtRef = useRef<number | null>(null);
   const goodFramesRef = useRef(0);
   const totalFramesRef = useRef(0);
+  const trackingSideRef = useRef<0 | 1 | null>(null);
+  const earCorrectionRef = useRef<{ dx: number; dy: number } | null>(null);
+  const currentGeometryRef = useRef<TrackingGeometry | null>(null);
+  const lastPointsRef = useRef<Point[] | null>(null);
   const stateRef = useRef<MonitorState>("idle");
   const soundRef = useRef(true);
   const sensitivityRef = useRef(55);
@@ -44,6 +57,8 @@ export default function Home() {
   const [calibrationProgress, setCalibrationProgress] = useState(0);
   const [error, setError] = useState("");
   const [cameraReady, setCameraReady] = useState(false);
+  const [earAdjustMode, setEarAdjustMode] = useState(false);
+  const [earAdjusted, setEarAdjusted] = useState(false);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { soundRef.current = sound; }, [sound]);
@@ -60,6 +75,12 @@ export default function Home() {
     startedAtRef.current = null;
     baselineRef.current = null;
     badSinceRef.current = null;
+    trackingSideRef.current = null;
+    earCorrectionRef.current = null;
+    currentGeometryRef.current = null;
+    lastPointsRef.current = null;
+    setEarAdjustMode(false);
+    setEarAdjusted(false);
     setCameraReady(false);
     setState("idle");
   }, []);
@@ -91,6 +112,42 @@ export default function Home() {
     oscillator.stop(context.currentTime + 0.32);
   };
 
+  const getTrackingGeometry = (p: Point[]): TrackingGeometry | null => {
+    const candidates = [
+      { side: 0 as const, ear: p[7], shoulder: p[11], nose: p[0] },
+      { side: 1 as const, ear: p[8], shoulder: p[12], nose: p[0] },
+    ].filter(({ ear, shoulder, nose }) => ear && shoulder && nose)
+      .map((item) => ({ ...item, confidence: Math.min(item.ear.visibility ?? 1, item.shoulder.visibility ?? 1, item.nose.visibility ?? 1) }))
+      .sort((a, b) => b.confidence - a.confidence);
+    const locked = trackingSideRef.current;
+    const best = locked === null ? candidates[0] : candidates.find((item) => item.side === locked);
+    if (!best || best.confidence < .3) return null;
+    if (trackingSideRef.current === null) trackingSideRef.current = best.side;
+    const leftShoulder = p[11];
+    const rightShoulder = p[12];
+    const shoulderSpan = leftShoulder && rightShoulder && Math.min(leftShoulder.visibility ?? 1, rightShoulder.visibility ?? 1) >= .3
+      ? Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y)
+      : 0;
+    const faceLength = Math.hypot(best.ear.x - best.nose.x, best.ear.y - best.nose.y);
+    const scale = shoulderSpan >= .045 ? shoulderSpan : faceLength >= .045 ? faceLength * 1.15 : 0;
+    if (!scale) return null;
+    const correction = earCorrectionRef.current;
+    const ear = correction
+      ? { ...best.ear, x: best.ear.x + correction.dx * scale, y: best.ear.y + correction.dy * scale }
+      : best.ear;
+    const geometry: TrackingGeometry = {
+      rawEar: best.ear,
+      ear,
+      shoulder: best.shoulder,
+      nose: best.nose,
+      scale,
+      facing: Math.sign(best.nose.x - best.ear.x) || 1,
+      side: best.side,
+    };
+    currentGeometryRef.current = geometry;
+    return geometry;
+  };
+
   const drawPose = (points: Point[], status: MonitorState) => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -108,38 +165,33 @@ export default function Home() {
     context.strokeStyle = color;
     context.shadowColor = color;
     context.shadowBlur = 12;
-    CONNECTIONS.forEach(([a, b]) => {
-      const p1 = points[a]; const p2 = points[b];
-      if (!p1 || !p2 || (p1.visibility ?? 1) < .45 || (p2.visibility ?? 1) < .45) return;
-      context.beginPath(); context.moveTo(p1.x * width, p1.y * height); context.lineTo(p2.x * width, p2.y * height); context.stroke();
-    });
-    [7, 8, 11, 12].forEach((index) => {
-      const p = points[index]; if (!p || (p.visibility ?? 1) < .45) return;
-      context.beginPath(); context.fillStyle = "#fff"; context.arc(p.x * width, p.y * height, Math.max(5, width / 100), 0, Math.PI * 2); context.fill();
+    const geometry = getTrackingGeometry(points);
+    if (!geometry) return;
+    const leftShoulder = points[11];
+    const rightShoulder = points[12];
+    if (leftShoulder && rightShoulder && Math.min(leftShoulder.visibility ?? 1, rightShoulder.visibility ?? 1) >= .3) {
+      context.beginPath();
+      context.moveTo(leftShoulder.x * width, leftShoulder.y * height);
+      context.lineTo(rightShoulder.x * width, rightShoulder.y * height);
+      context.stroke();
+    }
+    context.beginPath();
+    context.moveTo(geometry.ear.x * width, geometry.ear.y * height);
+    context.lineTo(geometry.shoulder.x * width, geometry.shoulder.y * height);
+    context.stroke();
+    [geometry.ear, geometry.shoulder].forEach((point) => {
+      context.beginPath();
+      context.fillStyle = "#fff";
+      context.arc(point.x * width, point.y * height, Math.max(6, width / 95), 0, Math.PI * 2);
+      context.fill();
     });
     context.shadowBlur = 0;
   };
 
   const measureForwardHead = (p: Point[]) => {
-    const candidates = [
-      { ear: p[7], shoulder: p[11], nose: p[0] },
-      { ear: p[8], shoulder: p[12], nose: p[0] },
-    ].filter(({ ear, shoulder, nose }) => ear && shoulder && nose)
-      .sort((a, b) => Math.min(b.ear.visibility ?? 1, b.shoulder.visibility ?? 1) - Math.min(a.ear.visibility ?? 1, a.shoulder.visibility ?? 1));
-    const best = candidates[0];
-    if (!best || Math.min(best.ear.visibility ?? 1, best.shoulder.visibility ?? 1, best.nose.visibility ?? 1) < .35) return null;
-    const leftShoulder = p[11];
-    const rightShoulder = p[12];
-    const shoulderSpan = leftShoulder && rightShoulder && Math.min(leftShoulder.visibility ?? 1, rightShoulder.visibility ?? 1) >= .3
-      ? Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y)
-      : 0;
-    const faceLength = Math.hypot(best.ear.x - best.nose.x, best.ear.y - best.nose.y);
-    // 双肩清晰时用肩宽归一化；侧身遮挡一侧肩膀时退回耳—鼻长度。
-    // 两者都不依赖髋部，适配只拍到头肩的桌面摄像头构图。
-    const scale = shoulderSpan >= .045 ? shoulderSpan : faceLength >= .045 ? faceLength * 1.15 : 0;
-    if (!scale) return null;
-    const facing = Math.sign(best.nose.x - best.ear.x) || 1;
-    return ((best.ear.x - best.shoulder.x) * facing) / scale;
+    const geometry = getTrackingGeometry(p);
+    if (!geometry) return null;
+    return ((geometry.ear.x - geometry.shoulder.x) * geometry.facing) / geometry.scale;
   };
 
   const runFrame = useCallback(() => {
@@ -154,6 +206,7 @@ export default function Home() {
         if (stateRef.current !== "calibrating") setState("lost");
         canvasRef.current?.getContext("2d")?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
       } else {
+        lastPointsRef.current = points;
         const score = measureForwardHead(points);
         if (score === null) {
           if (stateRef.current !== "calibrating") setState("lost");
@@ -201,6 +254,35 @@ export default function Home() {
     setState("calibrating");
   };
 
+  const handleEarClick = (event: MouseEvent<HTMLCanvasElement>) => {
+    if (!earAdjustMode) return;
+    const canvas = canvasRef.current;
+    const points = lastPointsRef.current;
+    if (!canvas || !points || !canvas.width || !canvas.height) return;
+    const rect = canvas.getBoundingClientRect();
+    const coverScale = Math.max(rect.width / canvas.width, rect.height / canvas.height);
+    const croppedX = (canvas.width * coverScale - rect.width) / 2;
+    const croppedY = (canvas.height * coverScale - rect.height) / 2;
+    // 先还原 object-fit: cover 的裁切，再还原预览画面的水平镜像。
+    const x = 1 - ((event.clientX - rect.left + croppedX) / coverScale) / canvas.width;
+    const y = ((event.clientY - rect.top + croppedY) / coverScale) / canvas.height;
+    const nearestSide = ([0, 1] as const)
+      .map((side) => ({ side, ear: points[side === 0 ? 7 : 8] }))
+      .filter((item) => item.ear)
+      .sort((a, b) => Math.hypot(a.ear.x - x, a.ear.y - y) - Math.hypot(b.ear.x - x, b.ear.y - y))[0]?.side;
+    if (nearestSide === undefined) return;
+    trackingSideRef.current = nearestSide;
+    const geometry = getTrackingGeometry(points);
+    if (!geometry) return;
+    earCorrectionRef.current = {
+      dx: (x - geometry.rawEar.x) / geometry.scale,
+      dy: (y - geometry.rawEar.y) / geometry.scale,
+    };
+    setEarAdjusted(true);
+    setEarAdjustMode(false);
+    calibrate();
+  };
+
   const startMonitor = async () => {
     setError(""); setState("loading");
     try {
@@ -217,6 +299,12 @@ export default function Home() {
         runningMode: "VIDEO", numPoses: 1, minPoseDetectionConfidence: .55, minPosePresenceConfidence: .55, minTrackingConfidence: .5,
       });
       startedAtRef.current = Date.now();
+      trackingSideRef.current = null;
+      earCorrectionRef.current = null;
+      currentGeometryRef.current = null;
+      lastPointsRef.current = null;
+      setEarAdjusted(false);
+      setEarAdjustMode(false);
       goodFramesRef.current = 0; totalFramesRef.current = 0; setSessionSeconds(0); setGoodPercent(100);
       calibrate();
       animationRef.current = requestAnimationFrame(runFrame);
@@ -248,11 +336,12 @@ export default function Home() {
         <div className="camera-card">
           <div className="camera-stage">
             <video ref={videoRef} playsInline muted className={cameraReady ? "visible" : ""} />
-            <canvas ref={canvasRef} />
+            <canvas ref={canvasRef} className={earAdjustMode ? "adjusting" : ""} onClick={handleEarClick} />
             {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>请将摄像头放在座位左上方<br />只需确保侧脸、耳朵和双肩在画面内</p></div>}
             <div className={`status-pill status-${state}`}><span />{statusText}</div>
             {state === "calibrating" && <div className="calibration"><b>标准坐姿校准中</b><div><i style={{ width: `${calibrationProgress}%` }} /></div><small>{calibrationProgress}%</small></div>}
             {state === "warning" && <div className="warning-message"><b>轻收下巴</b><span>让耳朵回到肩膀上方</span></div>}
+            {earAdjustMode && <div className="ear-adjust-message"><b>点击可见耳朵的中心</b><span>建议点耳洞前方的小凸起位置</span></div>}
           </div>
           <div className="camera-footer">
             <div><span className="live-dot" />{cameraReady ? "实时检测中" : "摄像头尚未开启"}</div>
@@ -274,7 +363,10 @@ export default function Home() {
             <div className="card-title"><span>提醒设置</span><small>ADJUST</small></div>
             <label><span>检测灵敏度 <b>{sensitivity < 40 ? "宽松" : sensitivity > 70 ? "敏锐" : "适中"}</b></span><input type="range" min="10" max="90" value={sensitivity} onChange={(e) => setSensitivity(Number(e.target.value))} /></label>
             <label><span>持续多久后提醒</span><select value={delay} onChange={(e) => setDelay(Number(e.target.value))}><option value="1">1 秒</option><option value="3">3 秒</option><option value="5">5 秒</option><option value="8">8 秒</option></select></label>
-            <button className="calibrate-button" disabled={!cameraReady || state === "calibrating"} onClick={calibrate}>◎ 重新校准标准坐姿</button>
+            <div className="adjust-buttons">
+              <button className={`ear-button ${earAdjusted ? "done" : ""}`} disabled={!cameraReady} onClick={() => setEarAdjustMode(!earAdjustMode)}>{earAdjustMode ? "取消耳位校正" : earAdjusted ? "✓ 耳位已校正" : "⌖ 校正耳朵位置"}</button>
+              <button className="calibrate-button" disabled={!cameraReady || state === "calibrating" || earAdjustMode} onClick={calibrate}>◎ 重新校准坐姿</button>
+            </div>
           </div>
           {state === "idle" || state === "error" ? <button className="start-button" onClick={startMonitor}><span>开启坐姿监督</span><i>→</i></button> : <button className="stop-button" onClick={stopMonitor}>结束本次监测</button>}
           {error && <p className="error-text">{error}</p>}

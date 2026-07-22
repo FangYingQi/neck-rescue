@@ -41,5 +41,6 @@ next-env.d.ts
 /outputs/
 /work/
 .sites-dev.*.log
+.sites-local.*.log
 /public/wasm/
 /public/models/
