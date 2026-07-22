@@ -37,5 +37,7 @@ test("uses grouped optical flow for manually selected ear and shoulder regions",
   assert.match(page, /median\(/);
   assert.match(page, /croppedX/);
   assert.match(page, /trackingQuality/);
+  assert.match(page, /tryRecoverTracking/);
+  assert.match(page, /lostFrames > 16/);
   assert.doesNotMatch(page, /PoseLandmarker|tasks-vision/);
 });

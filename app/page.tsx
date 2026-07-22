@@ -14,6 +14,7 @@ type Tracker = {
   shoulder: XY;
   scale: number;
   frame: number;
+  lostFrames: number;
 };
 
 function formatTime(total: number) {
@@ -177,7 +178,7 @@ export default function Home() {
         }
         const trace = xx + yy;
         const score = (trace - Math.sqrt((xx - yy) ** 2 + 4 * xy * xy)) / 2;
-        if (score > 120) candidates.push({ x, y, score });
+        if (score > 80) candidates.push({ x, y, score });
       }
     }
     candidates.sort((a, b) => b.score - a.score);
@@ -197,8 +198,8 @@ export default function Home() {
     const shoulder = selectedShoulderRef.current;
     if (!cv || !ear || !shoulder) return false;
     disposeTracker();
-    const earPoints = findFeatures(gray, ear, 42, 22);
-    const shoulderPoints = findFeatures(gray, shoulder, 56, 26);
+    const earPoints = findFeatures(gray, ear, 52, 34);
+    const shoulderPoints = findFeatures(gray, shoulder, 68, 42);
     if (earPoints.length < 5 || shoulderPoints.length < 5) return false;
     const points = [...earPoints, ...shoulderPoints];
     trackerRef.current = {
@@ -208,6 +209,7 @@ export default function Home() {
       ear: { ...ear }, shoulder: { ...shoulder },
       scale: Math.max(80, Math.hypot(ear.x - shoulder.x, ear.y - shoulder.y)),
       frame: 0,
+      lostFrames: 0,
     };
     baselineRef.current = null;
     calibrationRef.current = [];
@@ -217,16 +219,33 @@ export default function Home() {
     return true;
   };
 
-  const refreshFeatures = (gray: any, tracker: Tracker) => {
+  const refreshFeatures = (gray: any, tracker: Tracker, expanded = false) => {
     const cv = cvRef.current;
     if (!cv) return false;
-    const earPoints = findFeatures(gray, tracker.ear, 42, 22);
-    const shoulderPoints = findFeatures(gray, tracker.shoulder, 56, 26);
-    if (earPoints.length < 5 || shoulderPoints.length < 5) return false;
+    const earPoints = findFeatures(gray, tracker.ear, expanded ? 68 : 52, expanded ? 44 : 34);
+    const shoulderPoints = findFeatures(gray, tracker.shoulder, expanded ? 88 : 68, expanded ? 54 : 42);
+    if (earPoints.length < 4 || shoulderPoints.length < 4) return false;
     tracker.prevPts.delete();
     tracker.prevPts = buildPointMat(cv, [...earPoints, ...shoulderPoints]);
     tracker.groups = [...earPoints.map(() => 0), ...shoulderPoints.map(() => 1)];
     return true;
+  };
+
+  const tryRecoverTracking = (gray: any, tracker: Tracker) => {
+    tracker.lostFrames += 1;
+    const recovered = refreshFeatures(gray, tracker, true);
+    if (recovered) {
+      tracker.prevGray.delete();
+      tracker.prevGray = gray.clone();
+      setTrackingQuality(Math.max(8, 28 - tracker.lostFrames));
+      setState("lost");
+      drawTracking(tracker, "lost", 20);
+    } else {
+      setTrackingQuality(0);
+      setState("lost");
+      drawTracking(tracker, "lost", 0);
+    }
+    if (tracker.lostFrames > 16) disposeTracker();
   };
 
   const drawTracking = (tracker: Tracker, status: MonitorState, quality: number) => {
@@ -285,43 +304,43 @@ export default function Home() {
     const cv = cvRef.current; const tracker = trackerRef.current;
     if (!cv || !tracker) return;
     const nextPts = new cv.Mat(); const status = new cv.Mat(); const errors = new cv.Mat();
-    cv.calcOpticalFlowPyrLK(tracker.prevGray, gray, tracker.prevPts, nextPts, status, errors, new cv.Size(31, 31), 3, new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 24, .01));
+    cv.calcOpticalFlowPyrLK(tracker.prevGray, gray, tracker.prevPts, nextPts, status, errors, new cv.Size(41, 41), 4, new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, .01));
     const samples: { group: number; prev: XY; next: XY; error: number }[] = [];
     for (let i = 0; i < status.rows; i++) {
       const prev = { x: tracker.prevPts.data32F[i * 2], y: tracker.prevPts.data32F[i * 2 + 1] };
       const next = { x: nextPts.data32F[i * 2], y: nextPts.data32F[i * 2 + 1] };
       const error = errors.data32F[i] ?? 999;
-      if (status.data[i] === 1 && Number.isFinite(next.x) && Number.isFinite(next.y) && error < 45 && Math.hypot(next.x - prev.x, next.y - prev.y) < 45) samples.push({ group: tracker.groups[i], prev, next, error });
+      if (status.data[i] === 1 && Number.isFinite(next.x) && Number.isFinite(next.y) && error < 70 && Math.hypot(next.x - prev.x, next.y - prev.y) < 65) samples.push({ group: tracker.groups[i], prev, next, error });
     }
     const accepted: typeof samples = [];
     for (const group of [0, 1]) {
       const groupSamples = samples.filter((s) => s.group === group);
       const mdx = median(groupSamples.map((s) => s.next.x - s.prev.x));
       const mdy = median(groupSamples.map((s) => s.next.y - s.prev.y));
-      accepted.push(...groupSamples.filter((s) => Math.hypot((s.next.x - s.prev.x) - mdx, (s.next.y - s.prev.y) - mdy) < 4.5));
+      accepted.push(...groupSamples.filter((s) => Math.hypot((s.next.x - s.prev.x) - mdx, (s.next.y - s.prev.y) - mdy) < 7.5));
     }
     const earSamples = accepted.filter((s) => s.group === 0);
     const shoulderSamples = accepted.filter((s) => s.group === 1);
     nextPts.delete(); status.delete(); errors.delete();
-    if (earSamples.length < 4 || shoulderSamples.length < 4) {
-      setTrackingQuality(0); setState("lost"); drawTracking(tracker, "lost", 0); disposeTracker(); return;
+    if (earSamples.length < 3 || shoulderSamples.length < 3) {
+      tryRecoverTracking(gray, tracker); return;
     }
     tracker.ear.x += median(earSamples.map((s) => s.next.x - s.prev.x));
     tracker.ear.y += median(earSamples.map((s) => s.next.y - s.prev.y));
     tracker.shoulder.x += median(shoulderSamples.map((s) => s.next.x - s.prev.x));
     tracker.shoulder.y += median(shoulderSamples.map((s) => s.next.y - s.prev.y));
     const avgError = accepted.reduce((sum, s) => sum + s.error, 0) / accepted.length;
-    const quality = Math.max(0, Math.min(100, Math.round(Math.min(1, earSamples.length / 12, shoulderSamples.length / 14) * (1 - Math.min(avgError, 40) / 55) * 100)));
+    const quality = Math.max(0, Math.min(100, Math.round(Math.min(1, earSamples.length / 8, shoulderSamples.length / 10) * (1 - Math.min(avgError, 60) / 85) * 100)));
     setTrackingQuality(quality);
+    tracker.lostFrames = 0;
     tracker.frame += 1;
     tracker.prevGray.delete(); tracker.prevGray = gray.clone();
     tracker.prevPts.delete(); tracker.prevPts = buildPointMat(cv, accepted.map((s) => s.next));
     tracker.groups = accepted.map((s) => s.group);
-    if (tracker.frame % 24 === 0) refreshFeatures(gray, tracker);
-    const nextState = quality < 28 ? "lost" : updatePosture(tracker, quality);
-    if (quality < 28) setState("lost");
+    if (tracker.frame % 12 === 0) refreshFeatures(gray, tracker);
+    const nextState = quality < 15 ? "lost" : updatePosture(tracker, quality);
+    if (quality < 15) setState("lost");
     drawTracking(tracker, nextState, quality);
-    if (quality < 28) disposeTracker();
   };
 
   const runFrame = useCallback(() => {
@@ -400,7 +419,7 @@ export default function Home() {
   };
 
   const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : "请选择肩膀" : state === "calibrating" ? "正在校准" : state === "lost" ? "追踪已丢失" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
-  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示在画面中点击两个位置" : state === "calibrating" ? "保持自然好坐姿，目视屏幕" : state === "lost" ? "请重新选择耳朵和同侧肩膀" : state === "good" ? "追踪稳定，继续保持" : "画面与计算全部留在本机";
+  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示在画面中点击两个位置" : state === "calibrating" ? "保持自然好坐姿，目视屏幕" : state === "lost" ? trackerRef.current ? "正在当前位置自动补点，请稍候" : "自动恢复失败，请重新选择耳朵和肩膀" : state === "good" ? "追踪稳定，继续保持" : "画面与计算全部留在本机";
 
   return (
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
