@@ -64,3 +64,13 @@ test("uses multi-reference absolute localization with optical-flow prediction", 
   assert.match(page, /shoulderMatch\.score/);
   assert.doesNotMatch(page, /PoseLandmarker|tasks-vision/);
 });
+
+test("keeps the desktop monitor in one compact viewport", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(min-width:901px\)/);
+  assert.match(css, /height:100dvh/);
+  assert.match(css, /body \{ overflow:hidden; \}/);
+  assert.match(css, /height:min\(58vh,560px\)/);
+  assert.match(css, /\.setup-guide,footer \{ display:none; \}/);
+  assert.match(css, /max-height:700px/);
+});
