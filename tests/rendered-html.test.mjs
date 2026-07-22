@@ -21,18 +21,20 @@ test("server-renders the posture monitor", async () => {
 
   const html = await response.text();
   assert.match(html, /<title>正坐 · 头前伸坐姿监督<\/title>/);
-  assert.match(html, /开启坐姿监督/);
-  assert.match(html, /校正耳朵位置/);
-  assert.match(html, /本地识别 · 画面不上传/);
+  assert.match(html, /开启本地追踪/);
+  assert.match(html, /重选耳朵与肩膀/);
+  assert.match(html, /本地光流追踪 · 画面不上传/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/);
 });
 
-test("uses a single-side, manually correctable head anchor", async () => {
+test("uses grouped optical flow for manually selected ear and shoulder regions", async () => {
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /trackingSideRef/);
-  assert.match(page, /earCorrectionRef/);
-  assert.match(page, /handleEarClick/);
+  assert.match(page, /goodFeaturesToTrack/);
+  assert.match(page, /calcOpticalFlowPyrLK/);
+  assert.match(page, /earSamples/);
+  assert.match(page, /shoulderSamples/);
+  assert.match(page, /median\(/);
   assert.match(page, /croppedX/);
-  assert.match(page, /setEarAdjusted\(true\)/);
-  assert.doesNotMatch(page, /Math\.min\([^\n]*hip\.visibility/);
+  assert.match(page, /trackingQuality/);
+  assert.doesNotMatch(page, /PoseLandmarker|tasks-vision/);
 });
