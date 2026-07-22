@@ -16,6 +16,11 @@ type Tracker = {
   frame: number;
   lostFrames: number;
 };
+type RecoveryMemory = {
+  earTemplate: any;
+  shoulderTemplate: any;
+  relative: XY;
+};
 
 function formatTime(total: number) {
   return `${Math.floor(total / 60).toString().padStart(2, "0")}:${Math.floor(total % 60).toString().padStart(2, "0")}`;
@@ -35,6 +40,9 @@ export default function Home() {
   const streamRef = useRef<MediaStream | null>(null);
   const cvRef = useRef<Cv | null>(null);
   const trackerRef = useRef<Tracker | null>(null);
+  const recoveryRef = useRef<RecoveryMemory | null>(null);
+  const autoSearchingRef = useRef(false);
+  const lastReacquireRef = useRef(0);
   const animationRef = useRef<number | null>(null);
   const lastFrameRef = useRef(0);
   const selectedEarRef = useRef<XY | null>(null);
@@ -67,6 +75,7 @@ export default function Home() {
   const [calibrationProgress, setCalibrationProgress] = useState(0);
   const [error, setError] = useState("");
   const [cameraReady, setCameraReady] = useState(false);
+  const [autoSearching, setAutoSearching] = useState(false);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { selectionRef.current = selectionStep; }, [selectionStep]);
@@ -84,10 +93,19 @@ export default function Home() {
     trackerRef.current = null;
   };
 
+  const disposeRecovery = () => {
+    recoveryRef.current?.earTemplate?.delete?.();
+    recoveryRef.current?.shoulderTemplate?.delete?.();
+    recoveryRef.current = null;
+    autoSearchingRef.current = false;
+    setAutoSearching(false);
+  };
+
   const stopMonitor = useCallback(() => {
     if (animationRef.current) cancelAnimationFrame(animationRef.current);
     animationRef.current = null;
     disposeTracker();
+    disposeRecovery();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     startedAtRef.current = null;
@@ -192,7 +210,13 @@ export default function Home() {
 
   const buildPointMat = (cv: Cv, points: XY[]) => cv.matFromArray(points.length, 1, cv.CV_32FC2, points.flatMap((p) => [p.x, p.y]));
 
-  const initializeTracker = (gray: any) => {
+  const extractTemplate = (cv: Cv, gray: any, center: XY, width: number, height: number) => {
+    const x = Math.max(0, Math.min(gray.cols - width, Math.round(center.x - width / 2)));
+    const y = Math.max(0, Math.min(gray.rows - height, Math.round(center.y - height / 2)));
+    return gray.roi(new cv.Rect(x, y, width, height)).clone();
+  };
+
+  const initializeTracker = (gray: any, resetBaseline = true) => {
     const cv = cvRef.current;
     const ear = selectedEarRef.current;
     const shoulder = selectedShoulderRef.current;
@@ -211,12 +235,58 @@ export default function Home() {
       frame: 0,
       lostFrames: 0,
     };
-    baselineRef.current = null;
-    calibrationRef.current = [];
-    setCalibrationProgress(0);
+    if (resetBaseline) {
+      disposeRecovery();
+      recoveryRef.current = {
+        earTemplate: extractTemplate(cv, gray, ear, 48, 48),
+        shoulderTemplate: extractTemplate(cv, gray, shoulder, 64, 52),
+        relative: { x: shoulder.x - ear.x, y: shoulder.y - ear.y },
+      };
+      baselineRef.current = null;
+      calibrationRef.current = [];
+      setCalibrationProgress(0);
+    }
+    autoSearchingRef.current = false;
+    setAutoSearching(false);
     setTrackingQuality(100);
-    setState("calibrating");
+    setState(resetBaseline || baselineRef.current === null ? "calibrating" : "good");
     return true;
+  };
+
+  const matchTemplateInArea = (cv: Cv, gray: any, template: any, area: { x: number; y: number; width: number; height: number }) => {
+    const x = Math.max(0, Math.min(gray.cols - template.cols, Math.round(area.x)));
+    const y = Math.max(0, Math.min(gray.rows - template.rows, Math.round(area.y)));
+    const width = Math.max(template.cols, Math.min(gray.cols - x, Math.round(area.width)));
+    const height = Math.max(template.rows, Math.min(gray.rows - y, Math.round(area.height)));
+    const search = gray.roi(new cv.Rect(x, y, width, height));
+    const result = new cv.Mat();
+    cv.matchTemplate(search, template, result, cv.TM_CCOEFF_NORMED);
+    const match = cv.minMaxLoc(result);
+    const point = { x: x + match.maxLoc.x + template.cols / 2, y: y + match.maxLoc.y + template.rows / 2 };
+    search.delete(); result.delete();
+    return { point, score: match.maxVal as number };
+  };
+
+  const tryGlobalReacquire = (gray: any) => {
+    const cv = cvRef.current; const memory = recoveryRef.current;
+    if (!cv || !memory || performance.now() - lastReacquireRef.current < 650) return false;
+    lastReacquireRef.current = performance.now();
+    const earMatch = matchTemplateInArea(cv, gray, memory.earTemplate, { x: 0, y: 0, width: gray.cols, height: Math.round(gray.rows * .88) });
+    if (earMatch.score < .53) return false;
+    const expectedShoulder = { x: earMatch.point.x + memory.relative.x, y: earMatch.point.y + memory.relative.y };
+    const shoulderMatch = matchTemplateInArea(cv, gray, memory.shoulderTemplate, {
+      x: expectedShoulder.x - 125, y: expectedShoulder.y - 95,
+      width: 250 + memory.shoulderTemplate.cols, height: 190 + memory.shoulderTemplate.rows,
+    });
+    if (shoulderMatch.score < .48) return false;
+    const expectedDistance = Math.hypot(memory.relative.x, memory.relative.y);
+    const recoveredDistance = Math.hypot(shoulderMatch.point.x - earMatch.point.x, shoulderMatch.point.y - earMatch.point.y);
+    if (recoveredDistance < expectedDistance * .55 || recoveredDistance > expectedDistance * 1.55) return false;
+    selectedEarRef.current = earMatch.point;
+    selectedShoulderRef.current = shoulderMatch.point;
+    const restored = initializeTracker(gray, false);
+    if (restored) setTrackingQuality(Math.round(Math.min(earMatch.score, shoulderMatch.score) * 100));
+    return restored;
   };
 
   const refreshFeatures = (gray: any, tracker: Tracker, expanded = false) => {
@@ -245,7 +315,12 @@ export default function Home() {
       setState("lost");
       drawTracking(tracker, "lost", 0);
     }
-    if (tracker.lostFrames > 16) disposeTracker();
+    if (tracker.lostFrames > 16) {
+      disposeTracker();
+      autoSearchingRef.current = true;
+      setAutoSearching(true);
+      setState("lost");
+    }
   };
 
   const drawTracking = (tracker: Tracker, status: MonitorState, quality: number) => {
@@ -353,7 +428,11 @@ export default function Home() {
         if (needsInitRef.current) {
           needsInitRef.current = false;
           if (!initializeTracker(gray)) { setError("选择区域纹理不足，请点在耳朵轮廓和衣服肩线等纹理清晰的位置。"); setState("lost"); }
-        } else if (trackerRef.current && !selectionRef.current) trackFrame(gray);
+        } else if (trackerRef.current && !selectionRef.current) {
+          trackFrame(gray);
+        } else if (autoSearchingRef.current && !selectionRef.current) {
+          tryGlobalReacquire(gray);
+        }
         gray.delete();
       }
     }
@@ -362,6 +441,7 @@ export default function Home() {
 
   const beginSelection = () => {
     disposeTracker();
+    disposeRecovery();
     selectedEarRef.current = null; selectedShoulderRef.current = null;
     baselineRef.current = null; calibrationRef.current = []; needsInitRef.current = false;
     setCalibrationProgress(0); setTrackingQuality(0); setOffset(0); setError("");
@@ -418,8 +498,8 @@ export default function Home() {
     }
   };
 
-  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : "请选择肩膀" : state === "calibrating" ? "正在校准" : state === "lost" ? "追踪已丢失" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
-  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示在画面中点击两个位置" : state === "calibrating" ? "保持自然好坐姿，目视屏幕" : state === "lost" ? trackerRef.current ? "正在当前位置自动补点，请稍候" : "自动恢复失败，请重新选择耳朵和肩膀" : state === "good" ? "追踪稳定，继续保持" : "画面与计算全部留在本机";
+  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : "请选择肩膀" : state === "calibrating" ? "正在校准" : state === "lost" ? autoSearching ? "正在自动找回" : "正在恢复追踪" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
+  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示在画面中点击两个位置" : state === "calibrating" ? "保持自然好坐姿，目视屏幕" : state === "lost" ? autoSearching ? "正在匹配保存的耳朵和肩膀模板，无需操作" : "正在当前位置自动补点，请稍候" : state === "good" ? "追踪稳定，继续保持" : "画面与计算全部留在本机";
 
   return (
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
@@ -463,8 +543,8 @@ export default function Home() {
           {error && <p className="error-text">{error}</p>}
         </aside>
       </section>
-      <section className="setup-guide"><div><small>01</small><b>点击真实耳位</b><span>选可见耳朵的耳屏或清晰轮廓</span></div><div><small>02</small><b>点击同侧肩膀</b><span>选衣服肩线，不要选择椅背</span></div><div><small>03</small><b>低质量就暂停</b><span>遮挡或漂移时会要求重选，不会继续误报</span></div></section>
-      <footer>光流追踪适合固定摄像头与稳定光线；大幅转头或遮挡后请重新选择。<span>全部计算在此设备完成</span></footer>
+      <section className="setup-guide"><div><small>01</small><b>点击真实耳位</b><span>选可见耳朵的耳屏或清晰轮廓</span></div><div><small>02</small><b>点击同侧肩膀</b><span>选衣服肩线，不要选择椅背</span></div><div><small>03</small><b>丢失后自动找回</b><span>双模板重新匹配成功后自动恢复光流</span></div></section>
+      <footer>离开画面或发生遮挡后，回到接近初始姿态即可自动恢复追踪。<span>全部计算在此设备完成</span></footer>
     </main>
   );
 }
