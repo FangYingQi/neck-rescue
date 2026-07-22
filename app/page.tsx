@@ -122,16 +122,24 @@ export default function Home() {
 
   const measureForwardHead = (p: Point[]) => {
     const candidates = [
-      { ear: p[7], shoulder: p[11], hip: p[23], nose: p[0] },
-      { ear: p[8], shoulder: p[12], hip: p[24], nose: p[0] },
-    ].filter(({ ear, shoulder, hip, nose }) => ear && shoulder && hip && nose)
+      { ear: p[7], shoulder: p[11], nose: p[0] },
+      { ear: p[8], shoulder: p[12], nose: p[0] },
+    ].filter(({ ear, shoulder, nose }) => ear && shoulder && nose)
       .sort((a, b) => Math.min(b.ear.visibility ?? 1, b.shoulder.visibility ?? 1) - Math.min(a.ear.visibility ?? 1, a.shoulder.visibility ?? 1));
     const best = candidates[0];
-    if (!best || Math.min(best.ear.visibility ?? 1, best.shoulder.visibility ?? 1, best.hip.visibility ?? 1) < .42) return null;
-    const torso = Math.hypot(best.shoulder.x - best.hip.x, best.shoulder.y - best.hip.y);
-    if (torso < .06) return null;
+    if (!best || Math.min(best.ear.visibility ?? 1, best.shoulder.visibility ?? 1, best.nose.visibility ?? 1) < .35) return null;
+    const leftShoulder = p[11];
+    const rightShoulder = p[12];
+    const shoulderSpan = leftShoulder && rightShoulder && Math.min(leftShoulder.visibility ?? 1, rightShoulder.visibility ?? 1) >= .3
+      ? Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y)
+      : 0;
+    const faceLength = Math.hypot(best.ear.x - best.nose.x, best.ear.y - best.nose.y);
+    // 双肩清晰时用肩宽归一化；侧身遮挡一侧肩膀时退回耳—鼻长度。
+    // 两者都不依赖髋部，适配只拍到头肩的桌面摄像头构图。
+    const scale = shoulderSpan >= .045 ? shoulderSpan : faceLength >= .045 ? faceLength * 1.15 : 0;
+    if (!scale) return null;
     const facing = Math.sign(best.nose.x - best.ear.x) || 1;
-    return ((best.ear.x - best.shoulder.x) * facing) / torso;
+    return ((best.ear.x - best.shoulder.x) * facing) / scale;
   };
 
   const runFrame = useCallback(() => {
@@ -163,7 +171,7 @@ export default function Home() {
         } else if (baselineRef.current !== null) {
           const delta = score - baselineRef.current;
           setOffset(Math.round(delta * 100));
-          const threshold = .34 - sensitivityRef.current * .0026;
+          const threshold = .25 - sensitivityRef.current * .002;
           const bad = delta > threshold;
           totalFramesRef.current += 1;
           if (!bad) goodFramesRef.current += 1;
@@ -220,7 +228,7 @@ export default function Home() {
   };
 
   const statusText = state === "warning" ? "头部前伸了" : state === "calibrating" ? "正在校准" : state === "lost" ? "请回到画面中" : state === "loading" ? "正在准备识别" : state === "good" ? "坐姿很棒" : "等待开始";
-  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到肩膀上方" : state === "calibrating" ? "保持自然挺直，目视屏幕" : state === "lost" ? "请让耳朵、肩膀和髋部同时入镜" : state === "good" ? "保持放松，继续专注" : "摄像头画面只在你的设备上处理";
+  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到肩膀上方" : state === "calibrating" ? "保持自然挺直，目视屏幕" : state === "lost" ? "请让侧脸、耳朵和双肩尽量同时入镜" : state === "good" ? "保持放松，继续专注" : "摄像头画面只在你的设备上处理";
 
   return (
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
@@ -241,7 +249,7 @@ export default function Home() {
           <div className="camera-stage">
             <video ref={videoRef} playsInline muted className={cameraReady ? "visible" : ""} />
             <canvas ref={canvasRef} />
-            {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>请将摄像头放在座位左上方<br />确保头部、双肩和髋部在画面内</p></div>}
+            {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>请将摄像头放在座位左上方<br />只需确保侧脸、耳朵和双肩在画面内</p></div>}
             <div className={`status-pill status-${state}`}><span />{statusText}</div>
             {state === "calibrating" && <div className="calibration"><b>标准坐姿校准中</b><div><i style={{ width: `${calibrationProgress}%` }} /></div><small>{calibrationProgress}%</small></div>}
             {state === "warning" && <div className="warning-message"><b>轻收下巴</b><span>让耳朵回到肩膀上方</span></div>}
@@ -275,7 +283,7 @@ export default function Home() {
 
       <section className="setup-guide">
         <div><small>01</small><b>摄像头在左上方</b><span>高于眼睛约 20–40 cm，斜向拍摄侧面</span></div>
-        <div><small>02</small><b>保持上身完整入镜</b><span>耳朵、肩膀与髋部越清晰，判断越稳定</span></div>
+        <div><small>02</small><b>保持头肩清晰入镜</b><span>侧脸、耳朵和双肩清晰即可，不要求拍到髋部</span></div>
         <div><small>03</small><b>用自然好坐姿校准</b><span>不用刻意挺胸，保持你能长期维持的状态</span></div>
       </section>
       <footer>正坐不是医疗诊断工具。若有持续疼痛或麻木，请咨询专业医护人员。<span>视频始终留在此设备</span></footer>
