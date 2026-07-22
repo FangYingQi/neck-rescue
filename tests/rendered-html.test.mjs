@@ -29,7 +29,8 @@ test("server-renders the posture monitor", async () => {
 
 test("uses grouped optical flow for manually selected ear and shoulder regions", async () => {
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /goodFeaturesToTrack/);
+  assert.match(page, /结构张量/);
+  assert.match(page, /const score = \(trace - Math\.sqrt/);
   assert.match(page, /calcOpticalFlowPyrLK/);
   assert.match(page, /earSamples/);
   assert.match(page, /shoulderSamples/);

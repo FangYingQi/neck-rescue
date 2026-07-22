@@ -154,14 +154,38 @@ export default function Home() {
     return gray;
   };
 
-  const findFeatures = (cv: Cv, gray: any, anchor: XY, radius: number, maxCorners: number) => {
-    const mask = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1);
-    cv.circle(mask, new cv.Point(anchor.x, anchor.y), radius, new cv.Scalar(255), -1);
-    const corners = new cv.Mat();
-    cv.goodFeaturesToTrack(gray, corners, maxCorners, .012, 6, mask, 5, false, .04);
+  const findFeatures = (gray: any, anchor: XY, radius: number, maxCorners: number) => {
+    const width = gray.cols; const height = gray.rows; const pixels = gray.data as Uint8Array;
+    const candidates: { x: number; y: number; score: number }[] = [];
+    const startX = Math.max(4, Math.floor(anchor.x - radius));
+    const endX = Math.min(width - 5, Math.ceil(anchor.x + radius));
+    const startY = Math.max(4, Math.floor(anchor.y - radius));
+    const endY = Math.min(height - 5, Math.ceil(anchor.y + radius));
+    // 当前 OpenCV 构建未导出 goodFeaturesToTrack，因此直接在灰度图上计算
+    // 5×5 结构张量的最小特征值，并在点击区域内做非极大值筛选。
+    for (let y = startY; y <= endY; y += 3) {
+      for (let x = startX; x <= endX; x += 3) {
+        if ((x - anchor.x) ** 2 + (y - anchor.y) ** 2 > radius ** 2) continue;
+        let xx = 0; let yy = 0; let xy = 0;
+        for (let wy = -2; wy <= 2; wy++) {
+          for (let wx = -2; wx <= 2; wx++) {
+            const index = (y + wy) * width + x + wx;
+            const gx = pixels[index + 1] - pixels[index - 1];
+            const gy = pixels[index + width] - pixels[index - width];
+            xx += gx * gx; yy += gy * gy; xy += gx * gy;
+          }
+        }
+        const trace = xx + yy;
+        const score = (trace - Math.sqrt((xx - yy) ** 2 + 4 * xy * xy)) / 2;
+        if (score > 120) candidates.push({ x, y, score });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
     const points: XY[] = [];
-    for (let i = 0; i < corners.rows; i++) points.push({ x: corners.data32F[i * 2], y: corners.data32F[i * 2 + 1] });
-    mask.delete(); corners.delete();
+    for (const candidate of candidates) {
+      if (points.every((point) => Math.hypot(point.x - candidate.x, point.y - candidate.y) >= 7)) points.push({ x: candidate.x, y: candidate.y });
+      if (points.length >= maxCorners) break;
+    }
     return points;
   };
 
@@ -173,8 +197,8 @@ export default function Home() {
     const shoulder = selectedShoulderRef.current;
     if (!cv || !ear || !shoulder) return false;
     disposeTracker();
-    const earPoints = findFeatures(cv, gray, ear, 42, 22);
-    const shoulderPoints = findFeatures(cv, gray, shoulder, 56, 26);
+    const earPoints = findFeatures(gray, ear, 42, 22);
+    const shoulderPoints = findFeatures(gray, shoulder, 56, 26);
     if (earPoints.length < 5 || shoulderPoints.length < 5) return false;
     const points = [...earPoints, ...shoulderPoints];
     trackerRef.current = {
@@ -196,8 +220,8 @@ export default function Home() {
   const refreshFeatures = (gray: any, tracker: Tracker) => {
     const cv = cvRef.current;
     if (!cv) return false;
-    const earPoints = findFeatures(cv, gray, tracker.ear, 42, 22);
-    const shoulderPoints = findFeatures(cv, gray, tracker.shoulder, 56, 26);
+    const earPoints = findFeatures(gray, tracker.ear, 42, 22);
+    const shoulderPoints = findFeatures(gray, tracker.shoulder, 56, 26);
     if (earPoints.length < 5 || shoulderPoints.length < 5) return false;
     tracker.prevPts.delete();
     tracker.prevPts = buildPointMat(cv, [...earPoints, ...shoulderPoints]);

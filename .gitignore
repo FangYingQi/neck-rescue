@@ -43,5 +43,6 @@ next-env.d.ts
 .sites-dev.*.log
 .sites-local.*.log
 .sites-optical.*.log
+.sites-optical*.log
 /public/wasm/
 /public/models/
