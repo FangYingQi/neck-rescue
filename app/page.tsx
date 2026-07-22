@@ -475,7 +475,7 @@ export default function Home() {
     [ear, shoulder, body].forEach((point, index) => {
       context.beginPath(); context.arc(point.x, point.y, Math.max(8, canvas.width / 95), 0, Math.PI * 2); context.fill();
       context.shadowBlur = 0; context.fillStyle = "#17251c"; context.font = `700 ${Math.max(11, canvas.width / 100)}px sans-serif`; context.textAlign = "center";
-      context.fillText(index === 0 ? "耳" : index === 1 ? "肩" : "身", point.x, point.y - 16); context.fillStyle = "#fff"; context.shadowBlur = 12;
+      context.fillText(index === 0 ? "头" : index === 1 ? "肩" : "身", point.x, point.y - 16); context.fillStyle = "#fff"; context.shadowBlur = 12;
     });
     context.shadowBlur = 0;
   };
@@ -760,7 +760,7 @@ export default function Home() {
       if (gray) {
         if (needsInitRef.current) {
           needsInitRef.current = false;
-          if (!initializeTracker(gray)) { setError("选择区域纹理不足，请点在耳朵轮廓、衣服肩线和领口等纹理清晰的位置。"); setState("lost"); }
+          if (!initializeTracker(gray)) { setError("选择区域纹理不足，请点在耳朵、眼角、鼻尖、嘴角、衣服肩线或领口等纹理清晰的位置。"); setState("lost"); }
         } else if (trackerRef.current && !selectionRef.current) {
           trackFrame(gray);
         } else if (autoSearchingRef.current && !selectionRef.current) {
@@ -836,29 +836,29 @@ export default function Home() {
     }
   };
 
-  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : selectionStep === "shoulder" ? "请选择肩膀" : "请选择身体参考点" : state === "calibrating" ? "正在建立多参考模型" : state === "lost" ? autoSearching ? "正在自动找回" : "正在恢复追踪" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
-  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示依次点击耳朵、肩膀和上胸/领口" : state === "calibrating" ? "保持自然好坐姿约 8 秒，可以有轻微自然活动" : state === "lost" ? autoSearching ? "正在匹配保存的耳朵、肩膀和身体模板，无需操作" : "正在当前位置自动补点，请稍候" : state === "good" ? "光流预测与原点定位一致" : "画面与计算全部留在本机";
+  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择头部参考点" : selectionStep === "shoulder" ? "请选择肩膀" : "请选择身体参考点" : state === "calibrating" ? "正在建立多参考模型" : state === "lost" ? autoSearching ? "正在自动找回" : "正在恢复追踪" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
+  const statusHint = state === "warning" ? "轻收下巴，让头部参考点回到基准位置" : state === "selecting" ? "按提示依次点击头部、肩膀和上胸/领口" : state === "calibrating" ? "保持自然好坐姿约 8 秒，可以有轻微自然活动" : state === "lost" ? autoSearching ? "正在匹配保存的头部、肩膀和身体模板，无需操作" : "正在当前位置自动补点，请稍候" : state === "good" ? "光流预测与原点定位一致" : "画面与计算全部留在本机";
 
   return (
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
       <header className="topbar">
-        <a className="brand" href="#top" aria-label="正坐首页"><span className="brand-mark">正</span><span>正坐</span></a>
+        <a className="brand" href="#top" aria-label="救救脖子首页"><span className="brand-mark">救</span><span>救救脖子</span></a>
         <div className="privacy"><span className="privacy-dot" /> 本地光流追踪 · 画面不上传</div>
         <button className="sound-button" onClick={() => setSound(!sound)} aria-label={sound ? "关闭声音提醒" : "开启声音提醒"}>{sound ? "◖))" : "◖×"}<span>{sound ? "声音开启" : "已静音"}</span></button>
       </header>
       <section className="hero" id="top">
         <div className="eyebrow">LOCAL OPTICAL FLOW</div>
         <h1>你来选位置，<em>我来盯住变化。</em></h1>
-        <p className="intro">依次点击耳朵、同侧肩膀和上胸参考点。浏览器会建立多个标准坐姿关键帧，以初始采样为永久原点，让光流负责预测、模板负责绝对定位。</p>
+        <p className="intro">依次点击一个清晰的头部参考点、同侧肩膀和上胸参考点。头部可选择耳朵、眼角、鼻尖或嘴角；浏览器会以你的实际点击位置作为永久原点。</p>
       </section>
       <section className="workspace">
         <div className="camera-card">
           <div className="camera-stage">
             <video ref={videoRef} playsInline muted className={cameraReady ? "visible" : ""} />
             <canvas ref={canvasRef} className={selectionStep ? "adjusting" : ""} onClick={handleCanvasClick} />
-            {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>固定左上方摄像头<br />确保可见耳朵和同侧肩膀清晰</p></div>}
+            {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>固定左上方摄像头<br />确保头部参考点和同侧肩膀清晰</p></div>}
             <div className={`status-pill status-${state}`}><span />{statusText}</div>
-            {state === "selecting" && <div className="ear-adjust-message"><b>{selectionStep === "ear" ? "① 点击可见耳朵的耳屏中心" : selectionStep === "shoulder" ? "② 点击同侧肩膀的衣服肩线" : "③ 点击上胸、领口或后颈衣领"}</b><span>{selectionStep === "ear" ? "尽量选轮廓或纹理清晰的位置" : selectionStep === "shoulder" ? "不要点椅背，选择会随身体移动的位置" : "选择稳定、清晰且不会被手臂遮挡的衣服纹理"}</span></div>}
+            {state === "selecting" && <div className="ear-adjust-message"><b>{selectionStep === "ear" ? "① 点击头部参考点" : selectionStep === "shoulder" ? "② 点击同侧肩膀的衣服肩线" : "③ 点击上胸、领口或后颈衣领"}</b><span>{selectionStep === "ear" ? "耳朵、眼角、鼻尖或嘴角都可以，选择清晰且不易遮挡的位置" : selectionStep === "shoulder" ? "不要点椅背，选择会随身体移动的位置" : "选择稳定、清晰且不会被手臂遮挡的衣服纹理"}</span></div>}
             {state === "calibrating" && <div className="calibration"><b>多参考坐姿采样中</b><div><i style={{ width: `${calibrationProgress}%` }} /></div><small>{calibrationProgress}% · {referenceModelsRef.current.length}/8</small></div>}
             {state === "warning" && <div className="warning-message"><b>头向前伸了</b><span>轻收下巴，回到校准位置</span></div>}
           </div>
@@ -881,7 +881,7 @@ export default function Home() {
           {error && <p className="error-text">{error}</p>}
         </aside>
       </section>
-      <section className="setup-guide"><div><small>01</small><b>三个解剖参考点</b><span>依次选择耳朵、肩膀和上胸/领口纹理</span></div><div><small>02</small><b>八个标准关键帧</b><span>约 8 秒记录自然好坐姿的轻微变化</span></div><div><small>03</small><b>绝对原点防漂移</b><span>模板回到初始坐标系，光流只负责短时预测</span></div></section>
+      <section className="setup-guide"><div><small>01</small><b>三个解剖参考点</b><span>头部可选耳朵、眼角、鼻尖或嘴角，再选择肩膀和上胸</span></div><div><small>02</small><b>八个标准关键帧</b><span>约 8 秒记录自然好坐姿的轻微变化</span></div><div><small>03</small><b>绝对原点防漂移</b><span>模板回到初始坐标系，光流只负责短时预测</span></div></section>
       <footer>离开画面或发生遮挡后，回到接近初始姿态即可自动恢复追踪。<span>全部计算在此设备完成</span></footer>
     </main>
   );

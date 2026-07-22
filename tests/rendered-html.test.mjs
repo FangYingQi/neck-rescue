@@ -20,7 +20,9 @@ test("server-renders the posture monitor", async () => {
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
-  assert.match(html, /<title>正坐 · 头前伸坐姿监督<\/title>/);
+  assert.match(html, /<title>救救脖子 · 头前伸坐姿监督<\/title>/);
+  assert.match(html, /救救脖子/);
+  assert.match(html, /头部可选择耳朵、眼角、鼻尖或嘴角/);
   assert.match(html, /开启本地追踪/);
   assert.match(html, /重选三个参考点/);
   assert.match(html, /本地光流追踪 · 画面不上传/);
