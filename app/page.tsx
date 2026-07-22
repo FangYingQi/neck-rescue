@@ -6,10 +6,24 @@ type MonitorState = "idle" | "loading" | "selecting" | "calibrating" | "good" | 
 type SelectionStep = "ear" | "shoulder" | null;
 type XY = { x: number; y: number };
 type Cv = any;
+type TargetKind = "ear" | "shoulder";
+type ScaleName = "small" | "medium" | "large";
+type TrackInstance = {
+  id: string;
+  target: TargetKind;
+  scaleName: ScaleName;
+  radius: number;
+  template: any;
+  points: any;
+  anchor: XY;
+  quality: number;
+  templateScore: number;
+  valid: boolean;
+  lostFrames: number;
+};
 type Tracker = {
   prevGray: any;
-  prevPts: any;
-  groups: number[];
+  instances: TrackInstance[];
   ear: XY;
   shoulder: XY;
   scale: number;
@@ -20,6 +34,19 @@ type RecoveryMemory = {
   earTemplate: any;
   shoulderTemplate: any;
   relative: XY;
+};
+
+const INSTANCE_CONFIGS: Record<TargetKind, Array<{ name: ScaleName; radius: number; maxCorners: number; template: [number, number] }>> = {
+  ear: [
+    { name: "small", radius: 30, maxCorners: 18, template: [32, 32] },
+    { name: "medium", radius: 48, maxCorners: 28, template: [48, 48] },
+    { name: "large", radius: 68, maxCorners: 36, template: [72, 64] },
+  ],
+  shoulder: [
+    { name: "small", radius: 38, maxCorners: 20, template: [40, 32] },
+    { name: "medium", radius: 62, maxCorners: 32, template: [64, 52] },
+    { name: "large", radius: 88, maxCorners: 42, template: [88, 68] },
+  ],
 };
 
 function formatTime(total: number) {
@@ -88,7 +115,10 @@ export default function Home() {
     const tracker = trackerRef.current;
     if (tracker) {
       tracker.prevGray?.delete?.();
-      tracker.prevPts?.delete?.();
+      tracker.instances.forEach((instance) => {
+        instance.points?.delete?.();
+        instance.template?.delete?.();
+      });
     }
     trackerRef.current = null;
   };
@@ -216,24 +246,70 @@ export default function Home() {
     return gray.roi(new cv.Rect(x, y, width, height)).clone();
   };
 
+  const createInstance = (cv: Cv, gray: any, target: TargetKind, anchor: XY, config: (typeof INSTANCE_CONFIGS)[TargetKind][number]) => {
+    const points = findFeatures(gray, anchor, config.radius, config.maxCorners);
+    return {
+      id: `${target}-${config.name}`,
+      target,
+      scaleName: config.name,
+      radius: config.radius,
+      template: extractTemplate(cv, gray, anchor, config.template[0], config.template[1]),
+      points: buildPointMat(cv, points),
+      anchor: { ...anchor },
+      quality: points.length >= 4 ? 100 : 0,
+      templateScore: 1,
+      valid: points.length >= 4,
+      lostFrames: 0,
+    } satisfies TrackInstance;
+  };
+
+  const rebuildInstance = (gray: any, instance: TrackInstance, anchor: XY, expanded = false) => {
+    const cv = cvRef.current;
+    if (!cv) return false;
+    const config = INSTANCE_CONFIGS[instance.target].find((item) => item.name === instance.scaleName)!;
+    const points = findFeatures(gray, anchor, instance.radius * (expanded ? 1.25 : 1), config.maxCorners);
+    instance.points.delete();
+    instance.points = buildPointMat(cv, points);
+    instance.anchor = { ...anchor };
+    instance.valid = points.length >= 4;
+    instance.quality = instance.valid ? Math.max(30, instance.quality) : 0;
+    instance.lostFrames = instance.valid ? 0 : instance.lostFrames + 1;
+    return instance.valid;
+  };
+
+  const consensusFor = (tracker: Tracker, target: TargetKind) => {
+    const candidates = tracker.instances.filter((instance) => instance.target === target && instance.valid && instance.quality >= 15);
+    if (candidates.length < 2) return null;
+    const agreementRadius = Math.max(12, tracker.scale * .12);
+    let cluster: TrackInstance[] = [];
+    for (const candidate of candidates) {
+      const nearby = candidates.filter((other) => Math.hypot(other.anchor.x - candidate.anchor.x, other.anchor.y - candidate.anchor.y) <= agreementRadius);
+      if (nearby.length > cluster.length) cluster = nearby;
+    }
+    if (cluster.length < 2) return null;
+    const point = { x: median(cluster.map((item) => item.anchor.x)), y: median(cluster.map((item) => item.anchor.y)) };
+    return { point, cluster, agreement: cluster.length / 3 };
+  };
+
   const initializeTracker = (gray: any, resetBaseline = true) => {
     const cv = cvRef.current;
     const ear = selectedEarRef.current;
     const shoulder = selectedShoulderRef.current;
     if (!cv || !ear || !shoulder) return false;
     disposeTracker();
-    const earPoints = findFeatures(gray, ear, 52, 34);
-    const shoulderPoints = findFeatures(gray, shoulder, 68, 42);
-    if (earPoints.length < 5 || shoulderPoints.length < 5) return false;
-    const points = [...earPoints, ...shoulderPoints];
+    const instances = [
+      ...INSTANCE_CONFIGS.ear.map((config) => createInstance(cv, gray, "ear", ear, config)),
+      ...INSTANCE_CONFIGS.shoulder.map((config) => createInstance(cv, gray, "shoulder", shoulder, config)),
+    ];
+    if (instances.filter((item) => item.target === "ear" && item.valid).length < 2 || instances.filter((item) => item.target === "shoulder" && item.valid).length < 2) {
+      instances.forEach((instance) => { instance.points.delete(); instance.template.delete(); });
+      return false;
+    }
     trackerRef.current = {
-      prevGray: gray.clone(),
-      prevPts: buildPointMat(cv, points),
-      groups: [...earPoints.map(() => 0), ...shoulderPoints.map(() => 1)],
+      prevGray: gray.clone(), instances,
       ear: { ...ear }, shoulder: { ...shoulder },
       scale: Math.max(80, Math.hypot(ear.x - shoulder.x, ear.y - shoulder.y)),
-      frame: 0,
-      lostFrames: 0,
+      frame: 0, lostFrames: 0,
     };
     if (resetBaseline) {
       disposeRecovery();
@@ -289,32 +365,26 @@ export default function Home() {
     return restored;
   };
 
-  const refreshFeatures = (gray: any, tracker: Tracker, expanded = false) => {
-    const cv = cvRef.current;
-    if (!cv) return false;
-    const earPoints = findFeatures(gray, tracker.ear, expanded ? 68 : 52, expanded ? 44 : 34);
-    const shoulderPoints = findFeatures(gray, tracker.shoulder, expanded ? 88 : 68, expanded ? 54 : 42);
-    if (earPoints.length < 4 || shoulderPoints.length < 4) return false;
-    tracker.prevPts.delete();
-    tracker.prevPts = buildPointMat(cv, [...earPoints, ...shoulderPoints]);
-    tracker.groups = [...earPoints.map(() => 0), ...shoulderPoints.map(() => 1)];
-    return true;
+  const refreshInstances = (gray: any, tracker: Tracker, expanded = false) => {
+    for (const target of ["ear", "shoulder"] as TargetKind[]) {
+      const anchor = target === "ear" ? tracker.ear : tracker.shoulder;
+      const hasConsensus = consensusFor(tracker, target) !== null;
+      for (const instance of tracker.instances.filter((item) => item.target === target)) {
+        if (!hasConsensus || !instance.valid || instance.quality < 35 || instance.points.rows < 5) rebuildInstance(gray, instance, anchor, expanded);
+      }
+    }
+    return consensusFor(tracker, "ear") !== null && consensusFor(tracker, "shoulder") !== null;
   };
 
   const tryRecoverTracking = (gray: any, tracker: Tracker) => {
     tracker.lostFrames += 1;
-    const recovered = refreshFeatures(gray, tracker, true);
-    if (recovered) {
-      tracker.prevGray.delete();
-      tracker.prevGray = gray.clone();
-      setTrackingQuality(Math.max(8, 28 - tracker.lostFrames));
-      setState("lost");
-      drawTracking(tracker, "lost", 20);
-    } else {
-      setTrackingQuality(0);
-      setState("lost");
-      drawTracking(tracker, "lost", 0);
-    }
+    const recovered = refreshInstances(gray, tracker, true);
+    tracker.prevGray.delete();
+    tracker.prevGray = gray.clone();
+    setTrackingQuality(recovered ? Math.max(8, 32 - tracker.lostFrames) : 0);
+    setState("lost");
+    drawTracking(tracker, "lost", recovered ? 20 : 0);
+    if (recovered) tracker.lostFrames = Math.max(0, tracker.lostFrames - 2);
     if (tracker.lostFrames > 16) {
       disposeTracker();
       autoSearchingRef.current = true;
@@ -334,6 +404,15 @@ export default function Home() {
     const ear = { x: tracker.ear.x * sx, y: tracker.ear.y * sy };
     const shoulder = { x: tracker.shoulder.x * sx, y: tracker.shoulder.y * sy };
     const color = status === "warning" ? "#ff6b5f" : quality < 45 ? "#ffd369" : "#b8f36a";
+    context.save();
+    context.shadowBlur = 0;
+    for (const instance of tracker.instances) {
+      context.beginPath();
+      context.arc(instance.anchor.x * sx, instance.anchor.y * sy, Math.max(3, canvas.width / 260), 0, Math.PI * 2);
+      context.fillStyle = instance.valid ? "rgba(184,243,106,.72)" : "rgba(255,211,105,.42)";
+      context.fill();
+    }
+    context.restore();
     context.strokeStyle = color; context.fillStyle = "#fff"; context.lineWidth = Math.max(4, canvas.width / 180); context.lineCap = "round";
     context.shadowColor = color; context.shadowBlur = 12;
     context.beginPath(); context.moveTo(ear.x, ear.y); context.lineTo(shoulder.x, shoulder.y); context.stroke();
@@ -375,46 +454,133 @@ export default function Home() {
     return overdue ? "warning" : "good";
   };
 
+  const verifyInstanceTemplate = (gray: any, instance: TrackInstance) => {
+    const cv = cvRef.current;
+    if (!cv) return;
+    const margin = Math.max(20, Math.round(instance.radius * .65));
+    const match = matchTemplateInArea(cv, gray, instance.template, {
+      x: instance.anchor.x - instance.template.cols / 2 - margin,
+      y: instance.anchor.y - instance.template.rows / 2 - margin,
+      width: instance.template.cols + margin * 2,
+      height: instance.template.rows + margin * 2,
+    });
+    instance.templateScore = Number.isFinite(match.score) ? match.score : 0;
+    const discrepancy = Math.hypot(match.point.x - instance.anchor.x, match.point.y - instance.anchor.y);
+    const minimumScore = instance.scaleName === "large" ? .44 : instance.scaleName === "medium" ? .42 : .39;
+    if (instance.templateScore >= minimumScore && discrepancy <= Math.max(16, instance.radius * .42)) {
+      const corrected = { x: instance.anchor.x * .72 + match.point.x * .28, y: instance.anchor.y * .72 + match.point.y * .28 };
+      instance.anchor = corrected;
+      instance.lostFrames = 0;
+      rebuildInstance(gray, instance, corrected);
+    } else {
+      instance.lostFrames += 1;
+      instance.quality *= .55;
+      if (instance.lostFrames >= 2) instance.valid = false;
+    }
+  };
+
+  const trackInstances = (cv: Cv, prevGray: any, gray: any, instances: TrackInstance[]) => {
+    const active = instances.filter((instance) => instance.valid && instance.points.rows >= 3);
+    const inputPoints: XY[] = [];
+    const owners: TrackInstance[] = [];
+    for (const instance of active) {
+      for (let index = 0; index < instance.points.rows; index++) {
+        inputPoints.push({ x: instance.points.data32F[index * 2], y: instance.points.data32F[index * 2 + 1] });
+        owners.push(instance);
+      }
+    }
+    if (!inputPoints.length) return;
+    const allPoints = buildPointMat(cv, inputPoints);
+    const forwardPts = new cv.Mat(); const forwardStatus = new cv.Mat(); const forwardErrors = new cv.Mat();
+    const backPts = new cv.Mat(); const backStatus = new cv.Mat(); const backErrors = new cv.Mat();
+    const criteria = new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, .01);
+    cv.calcOpticalFlowPyrLK(prevGray, gray, allPoints, forwardPts, forwardStatus, forwardErrors, new cv.Size(41, 41), 4, criteria);
+    cv.calcOpticalFlowPyrLK(gray, prevGray, forwardPts, backPts, backStatus, backErrors, new cv.Size(41, 41), 4, criteria);
+    const grouped = new Map<TrackInstance, Array<{ prev: XY; next: XY; error: number; forwardBackward: number }>>();
+    active.forEach((instance) => grouped.set(instance, []));
+    for (let i = 0; i < forwardStatus.rows; i++) {
+      const prev = inputPoints[i];
+      const next = { x: forwardPts.data32F[i * 2], y: forwardPts.data32F[i * 2 + 1] };
+      const back = { x: backPts.data32F[i * 2], y: backPts.data32F[i * 2 + 1] };
+      const error = forwardErrors.data32F[i] ?? 999;
+      const forwardBackward = Math.hypot(back.x - prev.x, back.y - prev.y);
+      if (forwardStatus.data[i] === 1 && backStatus.data[i] === 1 && Number.isFinite(next.x) && Number.isFinite(next.y) && error < 70 && forwardBackward < 2.8 && Math.hypot(next.x - prev.x, next.y - prev.y) < 65) {
+        grouped.get(owners[i])!.push({ prev, next, error, forwardBackward });
+      }
+    }
+    allPoints.delete(); forwardPts.delete(); forwardStatus.delete(); forwardErrors.delete(); backPts.delete(); backStatus.delete(); backErrors.delete();
+    for (const instance of active) {
+      const samples = grouped.get(instance)!;
+      const mdx = median(samples.map((sample) => sample.next.x - sample.prev.x));
+      const mdy = median(samples.map((sample) => sample.next.y - sample.prev.y));
+      const accepted = samples.filter((sample) => Math.hypot((sample.next.x - sample.prev.x) - mdx, (sample.next.y - sample.prev.y) - mdy) < 7.5);
+      if (accepted.length < 3) {
+        instance.valid = false;
+        instance.quality = 0;
+        instance.lostFrames += 1;
+        continue;
+      }
+      instance.anchor.x += median(accepted.map((sample) => sample.next.x - sample.prev.x));
+      instance.anchor.y += median(accepted.map((sample) => sample.next.y - sample.prev.y));
+      const avgError = accepted.reduce((sum, sample) => sum + sample.error + sample.forwardBackward * 8, 0) / accepted.length;
+      instance.quality = Math.max(0, Math.min(100, Math.round(Math.min(1, accepted.length / 8) * (1 - Math.min(avgError, 70) / 90) * 100)));
+      instance.lostFrames = 0;
+      instance.points.delete();
+      instance.points = buildPointMat(cv, accepted.map((sample) => sample.next));
+    }
+  };
+
   const trackFrame = (gray: any) => {
     const cv = cvRef.current; const tracker = trackerRef.current;
     if (!cv || !tracker) return;
-    const nextPts = new cv.Mat(); const status = new cv.Mat(); const errors = new cv.Mat();
-    cv.calcOpticalFlowPyrLK(tracker.prevGray, gray, tracker.prevPts, nextPts, status, errors, new cv.Size(41, 41), 4, new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, .01));
-    const samples: { group: number; prev: XY; next: XY; error: number }[] = [];
-    for (let i = 0; i < status.rows; i++) {
-      const prev = { x: tracker.prevPts.data32F[i * 2], y: tracker.prevPts.data32F[i * 2 + 1] };
-      const next = { x: nextPts.data32F[i * 2], y: nextPts.data32F[i * 2 + 1] };
-      const error = errors.data32F[i] ?? 999;
-      if (status.data[i] === 1 && Number.isFinite(next.x) && Number.isFinite(next.y) && error < 70 && Math.hypot(next.x - prev.x, next.y - prev.y) < 65) samples.push({ group: tracker.groups[i], prev, next, error });
-    }
-    const accepted: typeof samples = [];
-    for (const group of [0, 1]) {
-      const groupSamples = samples.filter((s) => s.group === group);
-      const mdx = median(groupSamples.map((s) => s.next.x - s.prev.x));
-      const mdy = median(groupSamples.map((s) => s.next.y - s.prev.y));
-      accepted.push(...groupSamples.filter((s) => Math.hypot((s.next.x - s.prev.x) - mdx, (s.next.y - s.prev.y) - mdy) < 7.5));
-    }
-    const earSamples = accepted.filter((s) => s.group === 0);
-    const shoulderSamples = accepted.filter((s) => s.group === 1);
-    nextPts.delete(); status.delete(); errors.delete();
-    if (earSamples.length < 3 || shoulderSamples.length < 3) {
-      tryRecoverTracking(gray, tracker); return;
-    }
-    tracker.ear.x += median(earSamples.map((s) => s.next.x - s.prev.x));
-    tracker.ear.y += median(earSamples.map((s) => s.next.y - s.prev.y));
-    tracker.shoulder.x += median(shoulderSamples.map((s) => s.next.x - s.prev.x));
-    tracker.shoulder.y += median(shoulderSamples.map((s) => s.next.y - s.prev.y));
-    const avgError = accepted.reduce((sum, s) => sum + s.error, 0) / accepted.length;
-    const quality = Math.max(0, Math.min(100, Math.round(Math.min(1, earSamples.length / 8, shoulderSamples.length / 10) * (1 - Math.min(avgError, 60) / 85) * 100)));
-    setTrackingQuality(quality);
-    tracker.lostFrames = 0;
+    trackInstances(cv, tracker.prevGray, gray, tracker.instances);
     tracker.frame += 1;
+
+    let earConsensus = consensusFor(tracker, "ear");
+    let shoulderConsensus = consensusFor(tracker, "shoulder");
+    if (!earConsensus || !shoulderConsensus) {
+      tryRecoverTracking(gray, tracker);
+      return;
+    }
+    tracker.ear = earConsensus.point;
+    tracker.shoulder = shoulderConsensus.point;
+
+    // 每隔数帧使用最初保存且从不更新的模板核验位置，阻止缓慢累积漂移。
+    if (tracker.frame % 10 === 0) {
+      tracker.instances.forEach((instance) => {
+        if (instance.valid) verifyInstanceTemplate(gray, instance);
+      });
+      earConsensus = consensusFor(tracker, "ear");
+      shoulderConsensus = consensusFor(tracker, "shoulder");
+      if (!earConsensus || !shoulderConsensus) {
+        tryRecoverTracking(gray, tracker);
+        return;
+      }
+      tracker.ear = earConsensus.point;
+      tracker.shoulder = shoulderConsensus.point;
+    }
+
+    // 只重建偏离多数共识的实例，其余实例继续工作。
+    for (const instance of tracker.instances) {
+      const consensus = instance.target === "ear" ? tracker.ear : tracker.shoulder;
+      if (!instance.valid || Math.hypot(instance.anchor.x - consensus.x, instance.anchor.y - consensus.y) > Math.max(14, tracker.scale * .14)) {
+        rebuildInstance(gray, instance, consensus, true);
+      }
+    }
+
+    const active = tracker.instances.filter((instance) => instance.valid);
+    const averageQuality = active.reduce((sum, instance) => sum + instance.quality, 0) / Math.max(1, active.length);
+    const agreementQuality = Math.min(earConsensus.agreement, shoulderConsensus.agreement);
+    const templateQuality = median(active.map((instance) => Math.max(0, Math.min(1, instance.templateScore)))) || .5;
+    const quality = Math.max(0, Math.min(100, Math.round(averageQuality * (.55 + agreementQuality * .3 + templateQuality * .15))));
+    setTrackingQuality(quality);
+    if (quality < 35) {
+      tryRecoverTracking(gray, tracker);
+      return;
+    }
+    tracker.lostFrames = 0;
     tracker.prevGray.delete(); tracker.prevGray = gray.clone();
-    tracker.prevPts.delete(); tracker.prevPts = buildPointMat(cv, accepted.map((s) => s.next));
-    tracker.groups = accepted.map((s) => s.group);
-    if (tracker.frame % 12 === 0) refreshFeatures(gray, tracker);
-    const nextState = quality < 15 ? "lost" : updatePosture(tracker, quality);
-    if (quality < 15) setState("lost");
+    const nextState = updatePosture(tracker, quality);
     drawTracking(tracker, nextState, quality);
   };
 
@@ -511,7 +677,7 @@ export default function Home() {
       <section className="hero" id="top">
         <div className="eyebrow">LOCAL OPTICAL FLOW</div>
         <h1>你来选位置，<em>我来盯住变化。</em></h1>
-        <p className="intro">不用通用模型猜耳朵。点击可见耳朵和同侧肩膀后，浏览器会追踪两处真实图像纹理，只在持续前移时提醒。</p>
+        <p className="intro">不用通用模型猜耳朵。点击可见耳朵和同侧肩膀后，浏览器会用六个独立实例交叉核验两处真实纹理，只在可靠且持续前移时提醒。</p>
       </section>
       <section className="workspace">
         <div className="camera-card">
@@ -543,7 +709,7 @@ export default function Home() {
           {error && <p className="error-text">{error}</p>}
         </aside>
       </section>
-      <section className="setup-guide"><div><small>01</small><b>点击真实耳位</b><span>选可见耳朵的耳屏或清晰轮廓</span></div><div><small>02</small><b>点击同侧肩膀</b><span>选衣服肩线，不要选择椅背</span></div><div><small>03</small><b>丢失后自动找回</b><span>双模板重新匹配成功后自动恢复光流</span></div></section>
+      <section className="setup-guide"><div><small>01</small><b>点击真实耳位</b><span>选可见耳朵的耳屏或清晰轮廓</span></div><div><small>02</small><b>六实例交叉核验</b><span>耳朵与肩膀各用小、中、大三种尺度追踪</span></div><div><small>03</small><b>漂移与丢失自愈</b><span>单实例偏移就地重建，全组丢失后自动找回</span></div></section>
       <footer>离开画面或发生遮挡后，回到接近初始姿态即可自动恢复追踪。<span>全部计算在此设备完成</span></footer>
     </main>
   );

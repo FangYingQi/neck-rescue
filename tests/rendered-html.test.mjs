@@ -27,13 +27,24 @@ test("server-renders the posture monitor", async () => {
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/);
 });
 
-test("uses grouped optical flow for manually selected ear and shoulder regions", async () => {
+test("uses six-instance consensus optical flow with drift recovery", async () => {
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
   assert.match(page, /结构张量/);
   assert.match(page, /const score = \(trace - Math\.sqrt/);
   assert.match(page, /calcOpticalFlowPyrLK/);
-  assert.match(page, /earSamples/);
-  assert.match(page, /shoulderSamples/);
+  assert.match(page, /type TrackInstance/);
+  assert.match(page, /INSTANCE_CONFIGS/);
+  assert.match(page, /small/);
+  assert.match(page, /medium/);
+  assert.match(page, /large/);
+  assert.match(page, /forwardPts/);
+  assert.match(page, /backPts/);
+  assert.match(page, /forwardBackward/);
+  assert.match(page, /consensusFor/);
+  assert.match(page, /cluster\.length < 2/);
+  assert.match(page, /verifyInstanceTemplate/);
+  assert.match(page, /templateScore/);
+  assert.match(page, /rebuildInstance/);
   assert.match(page, /median\(/);
   assert.match(page, /croppedX/);
   assert.match(page, /trackingQuality/);
