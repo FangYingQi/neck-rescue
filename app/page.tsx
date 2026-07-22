@@ -45,6 +45,8 @@ type ReferenceModel = {
   patches: Record<TargetKind, ReferencePatch>;
   postureScore: number;
 };
+type VisionState = "idle" | "loading" | "ready" | "error";
+type VisionSignal = { target: TargetKind; point: XY; score: number; receivedAt: number };
 
 const INSTANCE_CONFIGS: Record<TargetKind, Array<{ name: ScaleName; radius: number; maxCorners: number; template: [number, number] }>> = {
   ear: [
@@ -82,6 +84,7 @@ export default function Home() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const workCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const visionCropCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cvRef = useRef<Cv | null>(null);
   const trackerRef = useRef<Tracker | null>(null);
@@ -94,6 +97,14 @@ export default function Home() {
   const selectedShoulderRef = useRef<XY | null>(null);
   const selectedBodyRef = useRef<XY | null>(null);
   const referenceModelsRef = useRef<ReferenceModel[]>([]);
+  const visionWorkerRef = useRef<Worker | null>(null);
+  const visionStateRef = useRef<VisionState>("idle");
+  const visionInFlightRef = useRef(false);
+  const visionRequestRef = useRef(0);
+  const visionCandidatesRef = useRef(new Map<number, XY[]>());
+  const visionSignalRef = useRef<VisionSignal | null>(null);
+  const lastVisionRunRef = useRef(0);
+  const visionTargetIndexRef = useRef(0);
   const needsInitRef = useRef(false);
   const baselineRef = useRef<number | null>(null);
   const calibrationRef = useRef<number[]>([]);
@@ -123,6 +134,11 @@ export default function Home() {
   const [error, setError] = useState("");
   const [cameraReady, setCameraReady] = useState(false);
   const [autoSearching, setAutoSearching] = useState(false);
+  const [visionState, setVisionState] = useState<VisionState>("idle");
+  const [visionBackend, setVisionBackend] = useState("");
+  const [visionProgress, setVisionProgress] = useState(0);
+  const [visionSimilarity, setVisionSimilarity] = useState(0);
+  const [visionReferenceCount, setVisionReferenceCount] = useState(0);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { selectionRef.current = selectionStep; }, [selectionStep]);
@@ -165,6 +181,12 @@ export default function Home() {
     disposeTracker();
     disposeRecovery();
     disposeReferenceModels();
+    visionWorkerRef.current?.terminate();
+    visionWorkerRef.current = null;
+    visionStateRef.current = "idle";
+    visionInFlightRef.current = false;
+    visionCandidatesRef.current.clear();
+    visionSignalRef.current = null;
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     startedAtRef.current = null;
@@ -176,6 +198,11 @@ export default function Home() {
     setSelectionStep(null);
     setTrackingQuality(0);
     setCameraReady(false);
+    setVisionState("idle");
+    setVisionBackend("");
+    setVisionProgress(0);
+    setVisionSimilarity(0);
+    setVisionReferenceCount(0);
     setState("idle");
   }, []);
 
@@ -231,6 +258,66 @@ export default function Home() {
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     rgba.delete();
     return gray;
+  };
+
+  const cropVisionImage = (center: XY, size: number) => {
+    const source = workCanvasRef.current;
+    if (!source?.width || !source.height) return null;
+    const canvas = visionCropCanvasRef.current ?? document.createElement("canvas");
+    visionCropCanvasRef.current = canvas;
+    canvas.width = size; canvas.height = size;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    context.fillStyle = "#777"; context.fillRect(0, 0, size, size);
+    const x = Math.max(0, Math.min(source.width - size, Math.round(center.x - size / 2)));
+    const y = Math.max(0, Math.min(source.height - size, Math.round(center.y - size / 2)));
+    const width = Math.min(size, source.width - x); const height = Math.min(size, source.height - y);
+    context.drawImage(source, x, y, width, height, 0, 0, width, height);
+    const image = context.getImageData(0, 0, size, size);
+    return { data: image.data, width: size, height: size };
+  };
+
+  const ensureVisionSupervisor = () => {
+    if (visionWorkerRef.current || typeof Worker === "undefined") return visionWorkerRef.current;
+    const worker = new Worker(new URL("./vision-worker.ts", import.meta.url), { type: "module" });
+    visionWorkerRef.current = worker;
+    visionStateRef.current = "loading";
+    setVisionState("loading");
+    worker.onmessage = (event: MessageEvent<any>) => {
+      const message = event.data;
+      if (message.type === "state") {
+        visionStateRef.current = message.state;
+        setVisionState(message.state);
+        if (message.backend) setVisionBackend(message.backend);
+        if (Number.isFinite(message.progress)) setVisionProgress(message.progress);
+      } else if (message.type === "reference-ready") {
+        setVisionReferenceCount(message.count);
+      } else if (message.type === "verify-result") {
+        const candidates = visionCandidatesRef.current.get(message.requestId);
+        visionCandidatesRef.current.delete(message.requestId);
+        visionInFlightRef.current = false;
+        setVisionSimilarity(Math.max(0, Math.round(message.score * 100)));
+        if (candidates?.[message.bestIndex] && message.referenceCount > 0) {
+          visionSignalRef.current = { target: message.target, point: candidates[message.bestIndex], score: message.score, receivedAt: performance.now() };
+        }
+      } else if (message.type === "inference-error") {
+        visionInFlightRef.current = false;
+      }
+    };
+    worker.onerror = () => {
+      visionStateRef.current = "error";
+      visionInFlightRef.current = false;
+      setVisionState("error");
+    };
+    worker.postMessage({ type: "init" });
+    return worker;
+  };
+
+  const sendVisionReference = (target: TargetKind, referenceId: number, center: XY) => {
+    const worker = ensureVisionSupervisor();
+    const image = cropVisionImage(center, target === "ear" ? 144 : 168);
+    if (!worker || !image) return;
+    worker.postMessage({ type: "reference", target, referenceId, image }, [image.data.buffer]);
   };
 
   const findFeatures = (gray: any, anchor: XY, radius: number, maxCorners: number) => {
@@ -485,7 +572,7 @@ export default function Home() {
   const captureReferenceModel = (gray: any, tracker: Tracker) => {
     const cv = cvRef.current;
     if (!cv || referenceModelsRef.current.length >= 8) return;
-    referenceModelsRef.current.push({
+    const model: ReferenceModel = {
       id: referenceModelsRef.current.length,
       patches: {
         ear: extractReferencePatch(cv, gray, tracker.ear, 48, 48),
@@ -493,7 +580,14 @@ export default function Home() {
         body: extractReferencePatch(cv, gray, tracker.body, 68, 56),
       },
       postureScore: postureScoreFor(tracker),
-    });
+    };
+    referenceModelsRef.current.push(model);
+    // Transformer 特征库不需要保存全部帧；三组有间隔的参考图可控制后台计算量。
+    if (model.id % 3 === 0) {
+      sendVisionReference("ear", model.id, tracker.ear);
+      sendVisionReference("shoulder", model.id, tracker.shoulder);
+      sendVisionReference("body", model.id, tracker.body);
+    }
   };
 
   const locateTargetFromReferences = (gray: any, tracker: Tracker, target: TargetKind) => {
@@ -563,6 +657,50 @@ export default function Home() {
       }
     }
     return Math.min(ear.confidence, shoulder.confidence, body.confidence);
+  };
+
+  const requestVisionSupervision = (tracker: Tracker, quality: number) => {
+    if (visionStateRef.current !== "ready" || visionInFlightRef.current || stateRef.current === "calibrating") return;
+    const now = performance.now();
+    const interval = quality < 55 ? 800 : 1500;
+    if (now - lastVisionRunRef.current < interval) return;
+    const targets: TargetKind[] = ["ear", "shoulder", "body"];
+    const target = targets[visionTargetIndexRef.current++ % targets.length];
+    const anchor = target === "ear" ? tracker.ear : target === "shoulder" ? tracker.shoulder : tracker.body;
+    const offsets = [{ x: 0, y: 0 }, { x: -22, y: 0 }, { x: 22, y: 0 }, { x: 0, y: -22 }, { x: 0, y: 22 }];
+    const candidates = offsets.map((offset) => ({ x: anchor.x + offset.x, y: anchor.y + offset.y }));
+    const images = candidates.map((point) => cropVisionImage(point, target === "ear" ? 144 : 168));
+    if (images.some((image) => !image) || !visionWorkerRef.current) return;
+    const requestId = ++visionRequestRef.current;
+    visionCandidatesRef.current.set(requestId, candidates);
+    visionInFlightRef.current = true;
+    lastVisionRunRef.current = now;
+    const packed = images as Array<{ data: Uint8ClampedArray; width: number; height: number }>;
+    visionWorkerRef.current.postMessage({ type: "verify", requestId, target, images: packed }, packed.map((image) => image.data.buffer));
+  };
+
+  const applyVisionSignal = (gray: any, tracker: Tracker) => {
+    const signal = visionSignalRef.current;
+    visionSignalRef.current = null;
+    if (!signal || performance.now() - signal.receivedAt > 3000 || signal.score < .58) return null;
+    const current = signal.target === "ear" ? tracker.ear : signal.target === "shoulder" ? tracker.shoulder : tracker.body;
+    const original = { ...current };
+    const discrepancy = Math.hypot(signal.point.x - current.x, signal.point.y - current.y);
+    if (discrepancy > 38 && signal.score < .86) return null;
+    const modelWeight = discrepancy < 5 ? .25 : discrepancy < 16 ? .65 : 1;
+    const proposed = { x: current.x * (1 - modelWeight) + signal.point.x * modelWeight, y: current.y * (1 - modelWeight) + signal.point.y * modelWeight };
+    if (signal.target === "ear") tracker.ear = proposed;
+    else if (signal.target === "shoulder") tracker.shoulder = proposed;
+    else tracker.body = proposed;
+    // Transformer 只给候选区域；原始模板与三点几何必须再次确认后才允许重建光流。
+    const localized = localizeFromReferences(gray, tracker);
+    if (localized === null) {
+      if (signal.target === "ear") tracker.ear = original;
+      else if (signal.target === "shoulder") tracker.shoulder = original;
+      else tracker.body = original;
+      return null;
+    }
+    return Math.min(1, Math.max(0, signal.score));
   };
 
   const updatePosture = (tracker: Tracker, quality: number, gray: any) => {
@@ -690,9 +828,11 @@ export default function Home() {
     tracker.shoulder = shoulderConsensus.point;
     tracker.body = bodyConsensus.point;
 
-    // 光流只给出短时预测；多参考模板定期回到校准原点进行绝对定位。
-    let absoluteConfidence = referenceModelsRef.current.length >= 2 ? .35 : .5;
-    if (tracker.frame % 6 === 0 && referenceModelsRef.current.length >= 2) {
+    // 光流只给出短时预测；Transformer 选择候选区域，原始模板负责像素级重锚定。
+    const supervised = applyVisionSignal(gray, tracker);
+    let absoluteConfidence = supervised ?? (referenceModelsRef.current.length >= 2 ? .35 : .5);
+    const localizationInterval = visionStateRef.current === "ready" ? 24 : 6;
+    if (supervised === null && tracker.frame % localizationInterval === 0 && referenceModelsRef.current.length >= 2) {
       const localized = localizeFromReferences(gray, tracker);
       if (localized !== null) {
         absoluteConfidence = localized;
@@ -741,6 +881,7 @@ export default function Home() {
     const templateQuality = median(active.map((instance) => Math.max(0, Math.min(1, instance.templateScore)))) || .5;
     const quality = Math.max(0, Math.min(100, Math.round(averageQuality * (.5 + agreementQuality * .28 + templateQuality * .12 + absoluteConfidence * .1))));
     setTrackingQuality(quality);
+    requestVisionSupervision(tracker, quality);
     if (quality < 35) {
       tryRecoverTracking(gray, tracker);
       return;
@@ -777,6 +918,8 @@ export default function Home() {
     disposeRecovery();
     selectedEarRef.current = null; selectedShoulderRef.current = null; selectedBodyRef.current = null;
     disposeReferenceModels();
+    visionWorkerRef.current?.postMessage({ type: "reset" });
+    setVisionReferenceCount(0); setVisionSimilarity(0);
     baselineRef.current = null; calibrationRef.current = []; needsInitRef.current = false;
     setCalibrationProgress(0); setTrackingQuality(0); setOffset(0); setError("");
     setSelectionStep("ear"); setState("selecting");
@@ -785,6 +928,8 @@ export default function Home() {
   const calibrate = () => {
     if (!trackerRef.current) return;
     disposeReferenceModels();
+    visionWorkerRef.current?.postMessage({ type: "reset" });
+    setVisionReferenceCount(0); setVisionSimilarity(0);
     baselineRef.current = null; calibrationRef.current = []; badSinceRef.current = null;
     setCalibrationProgress(0); setOffset(0); setState("calibrating");
   };
@@ -827,6 +972,7 @@ export default function Home() {
       const overlay = canvasRef.current;
       if (overlay) { overlay.width = video.videoWidth; overlay.height = video.videoHeight; }
       captureGray(cv)?.delete();
+      ensureVisionSupervisor();
       beginSelection();
       animationRef.current = requestAnimationFrame(runFrame);
     } catch (cause) {
@@ -843,7 +989,7 @@ export default function Home() {
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
       <header className="topbar">
         <a className="brand" href="#top" aria-label="救救脖子首页"><span className="brand-mark">救</span><span>救救脖子</span></a>
-        <div className="privacy"><span className="privacy-dot" /> 本地光流追踪 · 画面不上传</div>
+        <div className="privacy"><span className="privacy-dot" /> 光流 + 本地视觉 Transformer · 画面不上传</div>
         <button className="sound-button" onClick={() => setSound(!sound)} aria-label={sound ? "关闭声音提醒" : "开启声音提醒"}>{sound ? "◖))" : "◖×"}<span>{sound ? "声音开启" : "已静音"}</span></button>
       </header>
       <section className="hero" id="top">
@@ -864,6 +1010,7 @@ export default function Home() {
           </div>
           <div className="camera-footer">
             <div><span className="live-dot" />{cameraReady ? `追踪质量 ${trackingQuality}%` : "摄像头尚未开启"}</div>
+            <div className={`vision-health vision-${visionState}`}>{visionState === "loading" ? `视觉模型 ${visionProgress}%` : visionState === "ready" ? `${visionBackend} 监工 ${visionSimilarity || "—"}% · 参考 ${visionReferenceCount}` : visionState === "error" ? "视觉模型不可用 · 已回退" : "视觉监工待命"}</div>
             <div className="confidence">前移量 <strong>{offset > 0 ? "+" : ""}{offset}</strong></div>
           </div>
         </div>

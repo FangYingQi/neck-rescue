@@ -25,7 +25,8 @@ test("server-renders the posture monitor", async () => {
   assert.match(html, /头部可选择耳朵、眼角、鼻尖或嘴角/);
   assert.match(html, /开启本地追踪/);
   assert.match(html, /重选三个参考点/);
-  assert.match(html, /本地光流追踪 · 画面不上传/);
+  assert.match(html, /光流 \+ 本地视觉 Transformer · 画面不上传/);
+  assert.match(html, /视觉监工待命/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/);
 });
 
@@ -75,4 +76,20 @@ test("keeps the desktop monitor in one compact viewport", async () => {
   assert.match(css, /height:min\(58vh,560px\)/);
   assert.match(css, /\.setup-guide,footer \{ display:none; \}/);
   assert.match(css, /max-height:700px/);
+});
+
+test("uses a low-frequency browser transformer to supervise optical flow", async () => {
+  const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const worker = await readFile(new URL("../app/vision-worker.ts", import.meta.url), "utf8");
+  assert.match(page, /requestVisionSupervision/);
+  assert.match(page, /applyVisionSignal/);
+  assert.match(page, /visionInFlightRef/);
+  assert.match(page, /localizeFromReferences\(gray, tracker\)/);
+  assert.match(page, /discrepancy > 38/);
+  assert.match(worker, /dinov2-small-ONNX/);
+  assert.match(worker, /device: "webgpu"/);
+  assert.match(worker, /device: "wasm"/);
+  assert.match(worker, /dtype: "q4"/);
+  assert.match(worker, /cosine/);
+  assert.match(worker, /references\.get/);
 });
