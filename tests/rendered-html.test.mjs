@@ -22,12 +22,12 @@ test("server-renders the posture monitor", async () => {
   const html = await response.text();
   assert.match(html, /<title>正坐 · 头前伸坐姿监督<\/title>/);
   assert.match(html, /开启本地追踪/);
-  assert.match(html, /重选耳朵与肩膀/);
+  assert.match(html, /重选三个参考点/);
   assert.match(html, /本地光流追踪 · 画面不上传/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/);
 });
 
-test("uses six-instance consensus optical flow with drift recovery", async () => {
+test("uses multi-reference absolute localization with optical-flow prediction", async () => {
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
   assert.match(page, /结构张量/);
   assert.match(page, /const score = \(trace - Math\.sqrt/);
@@ -45,6 +45,15 @@ test("uses six-instance consensus optical flow with drift recovery", async () =>
   assert.match(page, /verifyInstanceTemplate/);
   assert.match(page, /templateScore/);
   assert.match(page, /rebuildInstance/);
+  assert.match(page, /selectedBodyRef/);
+  assert.match(page, /bodyTemplate/);
+  assert.match(page, /type ReferenceModel/);
+  assert.match(page, /CALIBRATION_FRAMES = 144/);
+  assert.match(page, /captureReferenceModel/);
+  assert.match(page, /locateTargetFromReferences/);
+  assert.match(page, /localizeFromReferences/);
+  assert.match(page, /originOffset/);
+  assert.match(page, /absoluteConfidence/);
   assert.match(page, /median\(/);
   assert.match(page, /croppedX/);
   assert.match(page, /trackingQuality/);

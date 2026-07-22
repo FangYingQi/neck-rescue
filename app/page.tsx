@@ -3,10 +3,10 @@
 import { MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 
 type MonitorState = "idle" | "loading" | "selecting" | "calibrating" | "good" | "warning" | "lost" | "error";
-type SelectionStep = "ear" | "shoulder" | null;
+type SelectionStep = "ear" | "shoulder" | "body" | null;
 type XY = { x: number; y: number };
 type Cv = any;
-type TargetKind = "ear" | "shoulder";
+type TargetKind = "ear" | "shoulder" | "body";
 type ScaleName = "small" | "medium" | "large";
 type TrackInstance = {
   id: string;
@@ -26,14 +26,24 @@ type Tracker = {
   instances: TrackInstance[];
   ear: XY;
   shoulder: XY;
+  body: XY;
   scale: number;
   frame: number;
   lostFrames: number;
+  referenceMisses: number;
 };
 type RecoveryMemory = {
   earTemplate: any;
   shoulderTemplate: any;
+  bodyTemplate: any;
   relative: XY;
+  bodyRelative: XY;
+};
+type ReferencePatch = { template: any; originOffset: XY };
+type ReferenceModel = {
+  id: number;
+  patches: Record<TargetKind, ReferencePatch>;
+  postureScore: number;
 };
 
 const INSTANCE_CONFIGS: Record<TargetKind, Array<{ name: ScaleName; radius: number; maxCorners: number; template: [number, number] }>> = {
@@ -47,7 +57,15 @@ const INSTANCE_CONFIGS: Record<TargetKind, Array<{ name: ScaleName; radius: numb
     { name: "medium", radius: 62, maxCorners: 32, template: [64, 52] },
     { name: "large", radius: 88, maxCorners: 42, template: [88, 68] },
   ],
+  body: [
+    { name: "small", radius: 42, maxCorners: 22, template: [44, 36] },
+    { name: "medium", radius: 66, maxCorners: 32, template: [68, 56] },
+    { name: "large", radius: 92, maxCorners: 42, template: [92, 72] },
+  ],
 };
+
+const CALIBRATION_FRAMES = 144;
+const REFERENCE_INTERVAL = 18;
 
 function formatTime(total: number) {
   return `${Math.floor(total / 60).toString().padStart(2, "0")}:${Math.floor(total % 60).toString().padStart(2, "0")}`;
@@ -74,6 +92,8 @@ export default function Home() {
   const lastFrameRef = useRef(0);
   const selectedEarRef = useRef<XY | null>(null);
   const selectedShoulderRef = useRef<XY | null>(null);
+  const selectedBodyRef = useRef<XY | null>(null);
+  const referenceModelsRef = useRef<ReferenceModel[]>([]);
   const needsInitRef = useRef(false);
   const baselineRef = useRef<number | null>(null);
   const calibrationRef = useRef<number[]>([]);
@@ -126,9 +146,17 @@ export default function Home() {
   const disposeRecovery = () => {
     recoveryRef.current?.earTemplate?.delete?.();
     recoveryRef.current?.shoulderTemplate?.delete?.();
+    recoveryRef.current?.bodyTemplate?.delete?.();
     recoveryRef.current = null;
     autoSearchingRef.current = false;
     setAutoSearching(false);
+  };
+
+  const disposeReferenceModels = () => {
+    referenceModelsRef.current.forEach((model) => {
+      Object.values(model.patches).forEach((patch) => patch.template?.delete?.());
+    });
+    referenceModelsRef.current = [];
   };
 
   const stopMonitor = useCallback(() => {
@@ -136,12 +164,14 @@ export default function Home() {
     animationRef.current = null;
     disposeTracker();
     disposeRecovery();
+    disposeReferenceModels();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     startedAtRef.current = null;
     baselineRef.current = null;
     selectedEarRef.current = null;
     selectedShoulderRef.current = null;
+    selectedBodyRef.current = null;
     needsInitRef.current = false;
     setSelectionStep(null);
     setTrackingQuality(0);
@@ -246,6 +276,16 @@ export default function Home() {
     return gray.roi(new cv.Rect(x, y, width, height)).clone();
   };
 
+  const extractReferencePatch = (cv: Cv, gray: any, origin: XY, width: number, height: number): ReferencePatch => {
+    const x = Math.max(0, Math.min(gray.cols - width, Math.round(origin.x - width / 2)));
+    const y = Math.max(0, Math.min(gray.rows - height, Math.round(origin.y - height / 2)));
+    const templateCenter = { x: x + width / 2, y: y + height / 2 };
+    return {
+      template: gray.roi(new cv.Rect(x, y, width, height)).clone(),
+      originOffset: { x: origin.x - templateCenter.x, y: origin.y - templateCenter.y },
+    };
+  };
+
   const createInstance = (cv: Cv, gray: any, target: TargetKind, anchor: XY, config: (typeof INSTANCE_CONFIGS)[TargetKind][number]) => {
     const points = findFeatures(gray, anchor, config.radius, config.maxCorners);
     return {
@@ -295,29 +335,34 @@ export default function Home() {
     const cv = cvRef.current;
     const ear = selectedEarRef.current;
     const shoulder = selectedShoulderRef.current;
-    if (!cv || !ear || !shoulder) return false;
+    const body = selectedBodyRef.current;
+    if (!cv || !ear || !shoulder || !body) return false;
     disposeTracker();
     const instances = [
       ...INSTANCE_CONFIGS.ear.map((config) => createInstance(cv, gray, "ear", ear, config)),
       ...INSTANCE_CONFIGS.shoulder.map((config) => createInstance(cv, gray, "shoulder", shoulder, config)),
+      ...INSTANCE_CONFIGS.body.map((config) => createInstance(cv, gray, "body", body, config)),
     ];
-    if (instances.filter((item) => item.target === "ear" && item.valid).length < 2 || instances.filter((item) => item.target === "shoulder" && item.valid).length < 2) {
+    if (["ear", "shoulder", "body"].some((target) => instances.filter((item) => item.target === target && item.valid).length < 2)) {
       instances.forEach((instance) => { instance.points.delete(); instance.template.delete(); });
       return false;
     }
     trackerRef.current = {
       prevGray: gray.clone(), instances,
-      ear: { ...ear }, shoulder: { ...shoulder },
+      ear: { ...ear }, shoulder: { ...shoulder }, body: { ...body },
       scale: Math.max(80, Math.hypot(ear.x - shoulder.x, ear.y - shoulder.y)),
-      frame: 0, lostFrames: 0,
+      frame: 0, lostFrames: 0, referenceMisses: 0,
     };
     if (resetBaseline) {
       disposeRecovery();
       recoveryRef.current = {
         earTemplate: extractTemplate(cv, gray, ear, 48, 48),
         shoulderTemplate: extractTemplate(cv, gray, shoulder, 64, 52),
+        bodyTemplate: extractTemplate(cv, gray, body, 68, 56),
         relative: { x: shoulder.x - ear.x, y: shoulder.y - ear.y },
+        bodyRelative: { x: body.x - shoulder.x, y: body.y - shoulder.y },
       };
+      disposeReferenceModels();
       baselineRef.current = null;
       calibrationRef.current = [];
       setCalibrationProgress(0);
@@ -358,22 +403,32 @@ export default function Home() {
     const expectedDistance = Math.hypot(memory.relative.x, memory.relative.y);
     const recoveredDistance = Math.hypot(shoulderMatch.point.x - earMatch.point.x, shoulderMatch.point.y - earMatch.point.y);
     if (recoveredDistance < expectedDistance * .55 || recoveredDistance > expectedDistance * 1.55) return false;
+    const expectedBody = { x: shoulderMatch.point.x + memory.bodyRelative.x, y: shoulderMatch.point.y + memory.bodyRelative.y };
+    const bodyMatch = matchTemplateInArea(cv, gray, memory.bodyTemplate, {
+      x: expectedBody.x - 105, y: expectedBody.y - 85,
+      width: 210 + memory.bodyTemplate.cols, height: 170 + memory.bodyTemplate.rows,
+    });
+    if (bodyMatch.score < .46) return false;
+    const expectedBodyDistance = Math.hypot(memory.bodyRelative.x, memory.bodyRelative.y);
+    const recoveredBodyDistance = Math.hypot(bodyMatch.point.x - shoulderMatch.point.x, bodyMatch.point.y - shoulderMatch.point.y);
+    if (recoveredBodyDistance < expectedBodyDistance * .5 || recoveredBodyDistance > expectedBodyDistance * 1.65) return false;
     selectedEarRef.current = earMatch.point;
     selectedShoulderRef.current = shoulderMatch.point;
+    selectedBodyRef.current = bodyMatch.point;
     const restored = initializeTracker(gray, false);
     if (restored) setTrackingQuality(Math.round(Math.min(earMatch.score, shoulderMatch.score) * 100));
     return restored;
   };
 
   const refreshInstances = (gray: any, tracker: Tracker, expanded = false) => {
-    for (const target of ["ear", "shoulder"] as TargetKind[]) {
-      const anchor = target === "ear" ? tracker.ear : tracker.shoulder;
+    for (const target of ["ear", "shoulder", "body"] as TargetKind[]) {
+      const anchor = target === "ear" ? tracker.ear : target === "shoulder" ? tracker.shoulder : tracker.body;
       const hasConsensus = consensusFor(tracker, target) !== null;
       for (const instance of tracker.instances.filter((item) => item.target === target)) {
         if (!hasConsensus || !instance.valid || instance.quality < 35 || instance.points.rows < 5) rebuildInstance(gray, instance, anchor, expanded);
       }
     }
-    return consensusFor(tracker, "ear") !== null && consensusFor(tracker, "shoulder") !== null;
+    return consensusFor(tracker, "ear") !== null && consensusFor(tracker, "shoulder") !== null && consensusFor(tracker, "body") !== null;
   };
 
   const tryRecoverTracking = (gray: any, tracker: Tracker) => {
@@ -403,6 +458,7 @@ export default function Home() {
     const sy = canvas.height / (workCanvasRef.current?.height || canvas.height);
     const ear = { x: tracker.ear.x * sx, y: tracker.ear.y * sy };
     const shoulder = { x: tracker.shoulder.x * sx, y: tracker.shoulder.y * sy };
+    const body = { x: tracker.body.x * sx, y: tracker.body.y * sy };
     const color = status === "warning" ? "#ff6b5f" : quality < 45 ? "#ffd369" : "#b8f36a";
     context.save();
     context.shadowBlur = 0;
@@ -415,23 +471,110 @@ export default function Home() {
     context.restore();
     context.strokeStyle = color; context.fillStyle = "#fff"; context.lineWidth = Math.max(4, canvas.width / 180); context.lineCap = "round";
     context.shadowColor = color; context.shadowBlur = 12;
-    context.beginPath(); context.moveTo(ear.x, ear.y); context.lineTo(shoulder.x, shoulder.y); context.stroke();
-    [ear, shoulder].forEach((point, index) => {
+    context.beginPath(); context.moveTo(ear.x, ear.y); context.lineTo(shoulder.x, shoulder.y); context.lineTo(body.x, body.y); context.stroke();
+    [ear, shoulder, body].forEach((point, index) => {
       context.beginPath(); context.arc(point.x, point.y, Math.max(8, canvas.width / 95), 0, Math.PI * 2); context.fill();
       context.shadowBlur = 0; context.fillStyle = "#17251c"; context.font = `700 ${Math.max(11, canvas.width / 100)}px sans-serif`; context.textAlign = "center";
-      context.fillText(index === 0 ? "耳" : "肩", point.x, point.y - 16); context.fillStyle = "#fff"; context.shadowBlur = 12;
+      context.fillText(index === 0 ? "耳" : index === 1 ? "肩" : "身", point.x, point.y - 16); context.fillStyle = "#fff"; context.shadowBlur = 12;
     });
     context.shadowBlur = 0;
   };
 
-  const updatePosture = (tracker: Tracker, quality: number) => {
+  const postureScoreFor = (tracker: Tracker) => ((tracker.shoulder.x - tracker.ear.x) * forwardDirectionRef.current) / tracker.scale;
+
+  const captureReferenceModel = (gray: any, tracker: Tracker) => {
+    const cv = cvRef.current;
+    if (!cv || referenceModelsRef.current.length >= 8) return;
+    referenceModelsRef.current.push({
+      id: referenceModelsRef.current.length,
+      patches: {
+        ear: extractReferencePatch(cv, gray, tracker.ear, 48, 48),
+        shoulder: extractReferencePatch(cv, gray, tracker.shoulder, 64, 52),
+        body: extractReferencePatch(cv, gray, tracker.body, 68, 56),
+      },
+      postureScore: postureScoreFor(tracker),
+    });
+  };
+
+  const locateTargetFromReferences = (gray: any, tracker: Tracker, target: TargetKind) => {
+    const cv = cvRef.current;
+    const models = referenceModelsRef.current;
+    if (!cv || models.length < 2) return null;
+    const predicted = target === "ear" ? tracker.ear : target === "shoulder" ? tracker.shoulder : tracker.body;
+    const margin = target === "ear" ? 52 : target === "shoulder" ? 68 : 74;
+    const minimumScore = target === "ear" ? .4 : .38;
+    const candidates = models.map((model) => {
+      const patch = model.patches[target];
+      const match = matchTemplateInArea(cv, gray, patch.template, {
+        x: predicted.x - patch.template.cols / 2 - margin,
+        y: predicted.y - patch.template.rows / 2 - margin,
+        width: patch.template.cols + margin * 2,
+        height: patch.template.rows + margin * 2,
+      });
+      return {
+        point: { x: match.point.x + patch.originOffset.x, y: match.point.y + patch.originOffset.y },
+        score: match.score,
+      };
+    }).filter((candidate) => Number.isFinite(candidate.score) && candidate.score >= minimumScore);
+    if (candidates.length < 2) return null;
+    let cluster: typeof candidates = [];
+    for (const candidate of candidates) {
+      const nearby = candidates.filter((other) => Math.hypot(other.point.x - candidate.point.x, other.point.y - candidate.point.y) <= 16);
+      if (nearby.length > cluster.length) cluster = nearby;
+    }
+    if (cluster.length < 2) return null;
+    const strongest = [...cluster].sort((a, b) => b.score - a.score).slice(0, 4);
+    return {
+      point: { x: median(strongest.map((item) => item.point.x)), y: median(strongest.map((item) => item.point.y)) },
+      confidence: median(strongest.map((item) => item.score)),
+      votes: strongest.length,
+    };
+  };
+
+  const localizeFromReferences = (gray: any, tracker: Tracker) => {
+    const memory = recoveryRef.current;
+    if (!memory) return null;
+    const ear = locateTargetFromReferences(gray, tracker, "ear");
+    const shoulder = locateTargetFromReferences(gray, tracker, "shoulder");
+    const body = locateTargetFromReferences(gray, tracker, "body");
+    if (!ear || !shoulder || !body) return null;
+    const earShoulderExpected = Math.hypot(memory.relative.x, memory.relative.y);
+    const earShoulderCurrent = Math.hypot(shoulder.point.x - ear.point.x, shoulder.point.y - ear.point.y);
+    const shoulderBodyExpected = Math.hypot(memory.bodyRelative.x, memory.bodyRelative.y);
+    const shoulderBodyCurrent = Math.hypot(body.point.x - shoulder.point.x, body.point.y - shoulder.point.y);
+    if (earShoulderCurrent < earShoulderExpected * .55 || earShoulderCurrent > earShoulderExpected * 1.55) return null;
+    if (shoulderBodyCurrent < shoulderBodyExpected * .5 || shoulderBodyCurrent > shoulderBodyExpected * 1.65) return null;
+    const absolute = { ear: ear.point, shoulder: shoulder.point, body: body.point };
+    for (const target of ["ear", "shoulder", "body"] as TargetKind[]) {
+      const current = target === "ear" ? tracker.ear : target === "shoulder" ? tracker.shoulder : tracker.body;
+      const correction = Math.hypot(absolute[target].x - current.x, absolute[target].y - current.y);
+      const corrected = { x: current.x * .25 + absolute[target].x * .75, y: current.y * .25 + absolute[target].y * .75 };
+      if (target === "ear") tracker.ear = corrected;
+      else if (target === "shoulder") tracker.shoulder = corrected;
+      else tracker.body = corrected;
+      const targetInstances = tracker.instances.filter((instance) => instance.target === target);
+      if (correction > 4) {
+        targetInstances.forEach((instance) => rebuildInstance(gray, instance, corrected));
+      } else {
+        targetInstances.forEach((instance) => {
+          instance.anchor.x += corrected.x - current.x;
+          instance.anchor.y += corrected.y - current.y;
+        });
+      }
+    }
+    return Math.min(ear.confidence, shoulder.confidence, body.confidence);
+  };
+
+  const updatePosture = (tracker: Tracker, quality: number, gray: any) => {
     // 画面是镜像显示：显示坐标向右，对应原始视频坐标向左。
-    const score = ((tracker.shoulder.x - tracker.ear.x) * forwardDirectionRef.current) / tracker.scale;
+    const score = postureScoreFor(tracker);
     if (stateRef.current === "calibrating") {
       calibrationRef.current.push(score);
-      setCalibrationProgress(Math.min(100, Math.round(calibrationRef.current.length / 35 * 100)));
-      if (calibrationRef.current.length >= 35) {
-        baselineRef.current = median(calibrationRef.current);
+      const sampleCount = calibrationRef.current.length;
+      if (sampleCount === 1 || sampleCount % REFERENCE_INTERVAL === 0) captureReferenceModel(gray, tracker);
+      setCalibrationProgress(Math.min(100, Math.round(sampleCount / CALIBRATION_FRAMES * 100)));
+      if (sampleCount >= CALIBRATION_FRAMES) {
+        baselineRef.current = median(referenceModelsRef.current.map((model) => model.postureScore));
         calibrationRef.current = [];
         badSinceRef.current = null;
         setState("good");
@@ -538,31 +681,55 @@ export default function Home() {
 
     let earConsensus = consensusFor(tracker, "ear");
     let shoulderConsensus = consensusFor(tracker, "shoulder");
-    if (!earConsensus || !shoulderConsensus) {
+    let bodyConsensus = consensusFor(tracker, "body");
+    if (!earConsensus || !shoulderConsensus || !bodyConsensus) {
       tryRecoverTracking(gray, tracker);
       return;
     }
     tracker.ear = earConsensus.point;
     tracker.shoulder = shoulderConsensus.point;
+    tracker.body = bodyConsensus.point;
+
+    // 光流只给出短时预测；多参考模板定期回到校准原点进行绝对定位。
+    let absoluteConfidence = referenceModelsRef.current.length >= 2 ? .35 : .5;
+    if (tracker.frame % 6 === 0 && referenceModelsRef.current.length >= 2) {
+      const localized = localizeFromReferences(gray, tracker);
+      if (localized !== null) {
+        absoluteConfidence = localized;
+        tracker.referenceMisses = 0;
+      } else {
+        absoluteConfidence = .1;
+        tracker.referenceMisses += 1;
+      }
+      if (tracker.referenceMisses > 18) {
+        disposeTracker();
+        autoSearchingRef.current = true;
+        setAutoSearching(true);
+        setState("lost");
+        return;
+      }
+    }
 
     // 每隔数帧使用最初保存且从不更新的模板核验位置，阻止缓慢累积漂移。
-    if (tracker.frame % 10 === 0) {
+    if (tracker.frame % 10 === 0 && referenceModelsRef.current.length < 2) {
       tracker.instances.forEach((instance) => {
         if (instance.valid) verifyInstanceTemplate(gray, instance);
       });
       earConsensus = consensusFor(tracker, "ear");
       shoulderConsensus = consensusFor(tracker, "shoulder");
-      if (!earConsensus || !shoulderConsensus) {
+      bodyConsensus = consensusFor(tracker, "body");
+      if (!earConsensus || !shoulderConsensus || !bodyConsensus) {
         tryRecoverTracking(gray, tracker);
         return;
       }
       tracker.ear = earConsensus.point;
       tracker.shoulder = shoulderConsensus.point;
+      tracker.body = bodyConsensus.point;
     }
 
     // 只重建偏离多数共识的实例，其余实例继续工作。
     for (const instance of tracker.instances) {
-      const consensus = instance.target === "ear" ? tracker.ear : tracker.shoulder;
+      const consensus = instance.target === "ear" ? tracker.ear : instance.target === "shoulder" ? tracker.shoulder : tracker.body;
       if (!instance.valid || Math.hypot(instance.anchor.x - consensus.x, instance.anchor.y - consensus.y) > Math.max(14, tracker.scale * .14)) {
         rebuildInstance(gray, instance, consensus, true);
       }
@@ -570,9 +737,9 @@ export default function Home() {
 
     const active = tracker.instances.filter((instance) => instance.valid);
     const averageQuality = active.reduce((sum, instance) => sum + instance.quality, 0) / Math.max(1, active.length);
-    const agreementQuality = Math.min(earConsensus.agreement, shoulderConsensus.agreement);
+    const agreementQuality = Math.min(earConsensus.agreement, shoulderConsensus.agreement, bodyConsensus.agreement);
     const templateQuality = median(active.map((instance) => Math.max(0, Math.min(1, instance.templateScore)))) || .5;
-    const quality = Math.max(0, Math.min(100, Math.round(averageQuality * (.55 + agreementQuality * .3 + templateQuality * .15))));
+    const quality = Math.max(0, Math.min(100, Math.round(averageQuality * (.5 + agreementQuality * .28 + templateQuality * .12 + absoluteConfidence * .1))));
     setTrackingQuality(quality);
     if (quality < 35) {
       tryRecoverTracking(gray, tracker);
@@ -580,7 +747,7 @@ export default function Home() {
     }
     tracker.lostFrames = 0;
     tracker.prevGray.delete(); tracker.prevGray = gray.clone();
-    const nextState = updatePosture(tracker, quality);
+    const nextState = updatePosture(tracker, quality, gray);
     drawTracking(tracker, nextState, quality);
   };
 
@@ -593,7 +760,7 @@ export default function Home() {
       if (gray) {
         if (needsInitRef.current) {
           needsInitRef.current = false;
-          if (!initializeTracker(gray)) { setError("选择区域纹理不足，请点在耳朵轮廓和衣服肩线等纹理清晰的位置。"); setState("lost"); }
+          if (!initializeTracker(gray)) { setError("选择区域纹理不足，请点在耳朵轮廓、衣服肩线和领口等纹理清晰的位置。"); setState("lost"); }
         } else if (trackerRef.current && !selectionRef.current) {
           trackFrame(gray);
         } else if (autoSearchingRef.current && !selectionRef.current) {
@@ -608,7 +775,8 @@ export default function Home() {
   const beginSelection = () => {
     disposeTracker();
     disposeRecovery();
-    selectedEarRef.current = null; selectedShoulderRef.current = null;
+    selectedEarRef.current = null; selectedShoulderRef.current = null; selectedBodyRef.current = null;
+    disposeReferenceModels();
     baselineRef.current = null; calibrationRef.current = []; needsInitRef.current = false;
     setCalibrationProgress(0); setTrackingQuality(0); setOffset(0); setError("");
     setSelectionStep("ear"); setState("selecting");
@@ -616,6 +784,7 @@ export default function Home() {
 
   const calibrate = () => {
     if (!trackerRef.current) return;
+    disposeReferenceModels();
     baselineRef.current = null; calibrationRef.current = []; badSinceRef.current = null;
     setCalibrationProgress(0); setOffset(0); setState("calibrating");
   };
@@ -636,7 +805,10 @@ export default function Home() {
     const point = clickToWorkPoint(event); if (!point) return;
     if (selectionRef.current === "ear") { selectedEarRef.current = point; setSelectionStep("shoulder"); return; }
     if (selectionRef.current === "shoulder") {
-      selectedShoulderRef.current = point; setSelectionStep(null); needsInitRef.current = true;
+      selectedShoulderRef.current = point; setSelectionStep("body"); return;
+    }
+    if (selectionRef.current === "body") {
+      selectedBodyRef.current = point; setSelectionStep(null); needsInitRef.current = true;
     }
   };
 
@@ -664,8 +836,8 @@ export default function Home() {
     }
   };
 
-  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : "请选择肩膀" : state === "calibrating" ? "正在校准" : state === "lost" ? autoSearching ? "正在自动找回" : "正在恢复追踪" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
-  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示在画面中点击两个位置" : state === "calibrating" ? "保持自然好坐姿，目视屏幕" : state === "lost" ? autoSearching ? "正在匹配保存的耳朵和肩膀模板，无需操作" : "正在当前位置自动补点，请稍候" : state === "good" ? "追踪稳定，继续保持" : "画面与计算全部留在本机";
+  const statusText = state === "warning" ? "头部前伸了" : state === "selecting" ? selectionStep === "ear" ? "请选择耳朵" : selectionStep === "shoulder" ? "请选择肩膀" : "请选择身体参考点" : state === "calibrating" ? "正在建立多参考模型" : state === "lost" ? autoSearching ? "正在自动找回" : "正在恢复追踪" : state === "loading" ? "正在加载光流引擎" : state === "good" ? "坐姿很棒" : "等待开始";
+  const statusHint = state === "warning" ? "轻收下巴，让耳朵回到基准位置" : state === "selecting" ? "按提示依次点击耳朵、肩膀和上胸/领口" : state === "calibrating" ? "保持自然好坐姿约 8 秒，可以有轻微自然活动" : state === "lost" ? autoSearching ? "正在匹配保存的耳朵、肩膀和身体模板，无需操作" : "正在当前位置自动补点，请稍候" : state === "good" ? "光流预测与原点定位一致" : "画面与计算全部留在本机";
 
   return (
     <main className={`app ${state === "warning" ? "is-warning" : ""}`}>
@@ -677,7 +849,7 @@ export default function Home() {
       <section className="hero" id="top">
         <div className="eyebrow">LOCAL OPTICAL FLOW</div>
         <h1>你来选位置，<em>我来盯住变化。</em></h1>
-        <p className="intro">不用通用模型猜耳朵。点击可见耳朵和同侧肩膀后，浏览器会用六个独立实例交叉核验两处真实纹理，只在可靠且持续前移时提醒。</p>
+        <p className="intro">依次点击耳朵、同侧肩膀和上胸参考点。浏览器会建立多个标准坐姿关键帧，以初始采样为永久原点，让光流负责预测、模板负责绝对定位。</p>
       </section>
       <section className="workspace">
         <div className="camera-card">
@@ -686,8 +858,8 @@ export default function Home() {
             <canvas ref={canvasRef} className={selectionStep ? "adjusting" : ""} onClick={handleCanvasClick} />
             {!cameraReady && <div className="camera-empty"><div className="camera-orbit"><span>●</span></div><strong>准备好就开始吧</strong><p>固定左上方摄像头<br />确保可见耳朵和同侧肩膀清晰</p></div>}
             <div className={`status-pill status-${state}`}><span />{statusText}</div>
-            {state === "selecting" && <div className="ear-adjust-message"><b>{selectionStep === "ear" ? "① 点击可见耳朵的耳屏中心" : "② 点击同侧肩膀的衣服肩线"}</b><span>{selectionStep === "ear" ? "尽量选轮廓或纹理清晰的位置" : "不要点椅背，选择会随身体移动的位置"}</span></div>}
-            {state === "calibrating" && <div className="calibration"><b>标准坐姿采样中</b><div><i style={{ width: `${calibrationProgress}%` }} /></div><small>{calibrationProgress}%</small></div>}
+            {state === "selecting" && <div className="ear-adjust-message"><b>{selectionStep === "ear" ? "① 点击可见耳朵的耳屏中心" : selectionStep === "shoulder" ? "② 点击同侧肩膀的衣服肩线" : "③ 点击上胸、领口或后颈衣领"}</b><span>{selectionStep === "ear" ? "尽量选轮廓或纹理清晰的位置" : selectionStep === "shoulder" ? "不要点椅背，选择会随身体移动的位置" : "选择稳定、清晰且不会被手臂遮挡的衣服纹理"}</span></div>}
+            {state === "calibrating" && <div className="calibration"><b>多参考坐姿采样中</b><div><i style={{ width: `${calibrationProgress}%` }} /></div><small>{calibrationProgress}% · {referenceModelsRef.current.length}/8</small></div>}
             {state === "warning" && <div className="warning-message"><b>头向前伸了</b><span>轻收下巴，回到校准位置</span></div>}
           </div>
           <div className="camera-footer">
@@ -703,13 +875,13 @@ export default function Home() {
             <label><span>你在画面中的朝向</span><select value={forwardDirection} onChange={(e) => { const value = Number(e.target.value); forwardDirectionRef.current = value; setForwardDirection(value); calibrate(); }}><option value="1">面朝画面右侧 →</option><option value="-1">← 面朝画面左侧</option></select></label>
             <label><span>检测灵敏度 <b>{sensitivity < 40 ? "宽松" : sensitivity > 70 ? "敏锐" : "适中"}</b></span><input type="range" min="10" max="90" value={sensitivity} onChange={(e) => setSensitivity(Number(e.target.value))} /></label>
             <label><span>持续多久后提醒</span><select value={delay} onChange={(e) => setDelay(Number(e.target.value))}><option value="1">1 秒</option><option value="3">3 秒</option><option value="5">5 秒</option><option value="8">8 秒</option></select></label>
-            <div className="adjust-buttons"><button className="ear-button" disabled={!cameraReady} onClick={beginSelection}>⌖ 重选耳朵与肩膀</button><button className="calibrate-button" disabled={!trackerRef.current || state === "calibrating"} onClick={calibrate}>◎ 重采标准坐姿</button></div>
+            <div className="adjust-buttons"><button className="ear-button" disabled={!cameraReady} onClick={beginSelection}>⌖ 重选三个参考点</button><button className="calibrate-button" disabled={!trackerRef.current || state === "calibrating"} onClick={calibrate}>◎ 重建多参考模型</button></div>
           </div>
           {state === "idle" || state === "error" ? <button className="start-button" onClick={startMonitor}><span>开启本地追踪</span><i>→</i></button> : <button className="stop-button" onClick={stopMonitor}>结束本次监测</button>}
           {error && <p className="error-text">{error}</p>}
         </aside>
       </section>
-      <section className="setup-guide"><div><small>01</small><b>点击真实耳位</b><span>选可见耳朵的耳屏或清晰轮廓</span></div><div><small>02</small><b>六实例交叉核验</b><span>耳朵与肩膀各用小、中、大三种尺度追踪</span></div><div><small>03</small><b>漂移与丢失自愈</b><span>单实例偏移就地重建，全组丢失后自动找回</span></div></section>
+      <section className="setup-guide"><div><small>01</small><b>三个解剖参考点</b><span>依次选择耳朵、肩膀和上胸/领口纹理</span></div><div><small>02</small><b>八个标准关键帧</b><span>约 8 秒记录自然好坐姿的轻微变化</span></div><div><small>03</small><b>绝对原点防漂移</b><span>模板回到初始坐标系，光流只负责短时预测</span></div></section>
       <footer>离开画面或发生遮挡后，回到接近初始姿态即可自动恢复追踪。<span>全部计算在此设备完成</span></footer>
     </main>
   );
