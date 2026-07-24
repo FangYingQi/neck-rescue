@@ -5,6 +5,7 @@
 **/.openai/
 local.properties
 **/build/
+**/release/
 captures/
 *.iml
 
