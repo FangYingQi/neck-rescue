@@ -1,98 +1,137 @@
-# vinext-starter
+# 救救脖子（Neck Rescue）
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+一款完全在 Android 手机本地运行的坐姿监督工具。手机使用前置摄像头和
+ML Kit Pose Detection 分析头部与肩部位置，并在同一局域网内提供浏览器监督台，
+用于校准标准姿态、查看实时画面和接收头前伸提醒。
 
-## Prerequisites
+> 本项目用于日常姿态提醒，不是医疗器械，不能替代医生、康复师或物理治疗师的诊断与建议。
 
-- Node.js `>=22.13.0`
+## 功能
 
-## Quick Start
+- CameraX 前置摄像头实时预览与图像分析
+- ML Kit Accurate Pose Detection 本地姿态识别
+- 左右肩中点作为身体参考点
+- 基于用户标准坐姿的头部偏移校准
+- 标准姿态线、当前姿态线和前伸方向示意
+- 明显转头时暂停前伸报警，并带有进入/恢复防抖
+- 超限持续一段时间后在手机和网页端提醒
+- 手机端显示半屏预览、应用名称、二维码和带 Token 的局域网网址
+- 电脑或另一台手机通过浏览器查看完整视频和跟踪状态
+- 网页端可建立/重建标准、暂停监督、开关声音、测试报警和调整视频画质
+- 详细人体关键点默认隐藏，可通过“显示捕捉标记”开关查看
+
+所有姿态分析都在监督手机上完成，不需要云端服务，也不需要异地访问。
+
+## 工作方式
+
+1. ML Kit 从每帧图像中提取眼睛、嘴角、耳朵、肩膀、髋部等姿态关键点。
+2. 程序合成头部参考点，并优先使用左右肩的中点作为肩部参考。
+3. 用户在正确坐姿下通过网页建立标准，程序保存标准头肩关系。
+4. 监督过程中比较当前头肩关系与标准值。
+5. 前伸超过阈值并持续指定时间后触发提醒；明显转头时暂缓报警。
+
+网页中的绿色头点是用于比较姿态变化的合成参考点，不代表医学意义上的头部重心。
+
+## 系统要求
+
+- Android 8.0（API 26）或更高版本
+- ARM64 Android 真机
+- 前置摄像头
+- 监督手机和浏览器设备位于同一 Wi-Fi/局域网
+- 构建环境使用 JDK 17 与 Android SDK 36
+
+当前版本号为 `0.1.0`。
+
+## 构建
+
+使用 Android Studio 打开仓库根目录，等待 Gradle 同步完成后运行 `app`。
+
+也可以从命令行构建 Debug APK：
 
 ```bash
-npm install
-npm run dev
-npm run build
+# Windows
+gradlew.bat assembleDebug
+
+# macOS / Linux
+./gradlew assembleDebug
 ```
 
-This starter does not use `wrangler.jsonc`.
+生成的 APK 位于：
 
-## Included Shape
-
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
+```text
+app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+运行静态检查和单元测试：
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+```bash
+# Windows
+gradlew.bat lintDebug testDebugUnitTest
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
+# macOS / Linux
+./gradlew lintDebug testDebugUnitTest
+```
 
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
+## 使用
 
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
+1. 在 Android 手机上安装并启动应用。
+2. 授予摄像头权限。
+3. 使用支架固定手机，让前置摄像头从座位侧面偏上方拍摄，确保脸部和双肩尽量完整入镜。
+4. 让电脑或另一台手机连接相同 Wi-Fi。
+5. 扫描应用中的二维码，或点击应用显示的网址复制后在浏览器打开。
+6. 保持自然、正确的坐姿，在网页端点击“保持正确姿态并建立标准”。
+7. 完成倒计时后开始监督；需要检查识别位置时，可打开“显示捕捉标记”。
 
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
+更换手机位置、座位、摄像头角度或使用者后，应重新建立标准姿态。
 
-## Useful Commands
+## 局域网监督台
 
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
+应用启动后会优先监听 TCP `8765` 端口；如果该端口已被占用，会选择一个可用端口。
+每次应用进程启动时都会生成新的访问 Token，完整网址和二维码只显示在手机端。
 
-## Learn More
+监督台采用局域网 HTTP 与 MJPEG 视频流，适合可信的家庭或办公 Wi-Fi。请勿直接暴露到公网，
+也不要在不可信网络中使用。Token 是访问控制手段，但不能替代 HTTPS 和完整身份认证。
 
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+## 隐私与权限
+
+- 摄像头画面和姿态分析默认只在本机及当前局域网中处理和传输。
+- 项目没有云端账户、遥测或远程服务器。
+- 应用不会把摄像头画面上传到本项目维护者。
+- Android 端禁用了应用数据备份。
+- 应用需要摄像头、网络/Wi-Fi 状态和振动权限。
+
+使用者仍需自行确保局域网可信，并遵守所在地关于摄像头、隐私和共同空间录像的规定。
+
+## 项目结构
+
+```text
+app/                    Android 应用
+  src/main/java/        CameraX、姿态识别、监督服务器和 Compose 界面
+  src/test/             坐标、姿态指标和跟踪逻辑测试
+gradle/                 Gradle Wrapper
+web-legacy/             早期浏览器版姿态跟踪原型（归档）
+```
+
+`web-legacy/` 仅用于保留早期实验代码；当前产品入口是 Android 应用内置的局域网监督台。
+
+## 已知限制
+
+- 当前只分析单人姿态。
+- 侧面遮挡、逆光、快速运动和宽松衣物可能降低关键点稳定性。
+- 耳部关键点属于全身姿态模型的粗粒度估计，不保证像素级贴合。
+- 当前 MJPEG 方案更重视局域网内易部署性，而不是低带宽和端到端加密。
+- 报警阈值属于日常提醒参数，不构成医学结论。
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。提交代码前请至少运行：
+
+```bash
+./gradlew lintDebug testDebugUnitTest assembleDebug
+```
+
+涉及姿态算法的改动，请在说明中包含摄像头角度、测试动作、预期结果和误判情况。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
